@@ -1,4 +1,5 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from copy import deepcopy
 from dataclasses import replace
@@ -11,6 +12,7 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event
 from types import SimpleNamespace
 from typing import Any, cast
 import unittest
@@ -160,6 +162,39 @@ class RuntimeAcceptance(RiskFixture):
             'session': 'telegram.session', 'review': self.config.name,
         }
         write_json(self.profile, self.profile_data)
+
+    def test_source_startup_and_monitor_cannot_publish_overlapping_broker_checks(self) -> None:
+        settings = load_settings(self.profile)
+        with Archive(settings.publications) as archive:
+            archive.initialize_runtime()
+        runtime = Runtime(settings, lambda *_: self.broker, None, models=AnalysisModels(chat_model, choices),
+                          storage=PostgresRuntimeStorage(settings), read_limit=limit_broker_read)
+        first_read, release_first, second_started, second_read = (Event() for _ in range(4))
+
+        def read_account() -> tuple[bool, bool]:
+            if first_read.is_set():
+                second_read.set()
+            else:
+                first_read.set()
+                self.assertTrue(release_first.wait(5))
+            return False, False
+
+        def monitor() -> None:
+            second_started.set()
+            runtime.refresh()
+
+        with patch.object(self.broker, 'account_activity', side_effect=read_account), ThreadPoolExecutor(2) as pool:
+            first = pool.submit(runtime.refresh)
+            self.assertTrue(first_read.wait(5))
+            second = pool.submit(monitor)
+            try:
+                self.assertTrue(second_started.wait(5))
+                self.assertFalse(second_read.wait(0.2))
+            finally:
+                release_first.set()
+            first.result()
+            second.result()
+            self.assertTrue(second_read.is_set())
 
     def jev_reply(self, request: httpx.Request) -> httpx.Response:
         data = json.loads(request.content)

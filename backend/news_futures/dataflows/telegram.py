@@ -73,6 +73,7 @@ async def collect(transport: Transport, archive: Archive, source: Source, *,
         until = utc_now()
         since = until - timedelta(days=7)
         history = await transport.history(source, since, until)
+        history.sort(key=lambda item: item.edited_at or item.published_at)
         archive.save_batch(source.id, pts, history, historical=live_since is None, checked_at=until,
                            history_since=since, history_before=live_since, notices=(
             'initial_history_available_only_7_days',
@@ -96,6 +97,8 @@ async def collect(transport: Transport, archive: Archive, source: Source, *,
                        'intermediate_editions_and_deleted_posts_unrecoverable')
         else:
             pts = difference.pts
+        if pts == state['pts'] and (not difference.final or difference.too_long):
+            raise ValueError('channel_cursor_stalled')
         checkpoint_time = (requested_at if difference.final and not difference.too_long
                            else datetime.fromisoformat(state['checked_at']))
         archive.save_batch(source.id, pts, publications,

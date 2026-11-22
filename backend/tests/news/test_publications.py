@@ -26,6 +26,18 @@ class ArchiveTest(unittest.TestCase):
         self.publication = Publication('telegram:123', '7', 'https://t.me/example/7',
                                        'Исходная подпись', now, now, unread_media=True)
 
+    def test_simulator_skips_a_publication_claimed_by_another_consumer(self) -> None:
+        item = self.publication
+        self.archive.save_batch(item.source, 1, [item])
+        with Archive(self.path) as other:
+            with self.archive.transaction():
+                self.archive.db.exec_driver_sql('SELECT revision FROM revisions FOR UPDATE').one()
+                simulate = Mock(side_effect=AssertionError('duplicate processing'))
+                other.process_pending(simulate)
+                simulate.assert_not_called()
+            other.process_pending(process_publication)
+            self.assertEqual(other.report()['revisions'][0]['status'], 'simulated')
+
     def test_history_editions_duplicate_and_restart(self) -> None:
         original = self.publication
         self.archive.save_batch(original.source, 10, [original], historical=True)

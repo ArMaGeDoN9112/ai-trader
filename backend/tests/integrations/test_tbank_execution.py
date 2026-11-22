@@ -25,6 +25,9 @@ class TBankExecutionTest(RiskFixture):
     def test_explicit_tp_rejection_cancels_sl_before_emergency_close(self) -> None:
         self.run_cycle('reject_tp')
 
+    def test_limit_stop_loss_does_not_confirm_market_protection(self) -> None:
+        self.run_cycle('limit_stop_loss')
+
     def test_partial_close_is_reconciled_before_submitting_only_the_residual(self) -> None:
         self.run_cycle('partial_close')
 
@@ -121,6 +124,8 @@ class TBankExecutionTest(RiskFixture):
                     'lotsRequested': args['quantity'], 'status': 'STOP_ORDER_STATUS_ACTIVE',
                     'exchangeOrderType': args['exchangeOrderType'], 'takeProfitType': args.get('takeProfitType'),
                 }
+                if scenario == 'limit_stop_loss' and stop_id == 'STOP_ORDER_TYPE_STOP_LOSS':
+                    stops[stop_id]['exchangeOrderType'] = 'EXCHANGE_ORDER_TYPE_LIMIT'
                 return httpx.Response(200, json={'stopOrderId': stop_id})
             if method == 'CancelSandboxStopOrder':
                 stop = stops[args['stopOrderId']]
@@ -240,6 +245,13 @@ class TBankExecutionTest(RiskFixture):
             executor = SandboxExecutor(events, broker)
             result = executor.start(archive, approval, allowed_contracts={self.contract_id},
                                     allow_independent_stops=True)
+            if scenario == 'limit_stop_loss':
+                self.assertEqual(result['status'], 'closed', result)
+                self.assertEqual([method for method, _ in writes], [
+                    'PostSandboxOrder', 'PostSandboxStopOrder', 'CancelSandboxStopOrder', 'PostSandboxOrder',
+                ])
+                self.assertEqual(positions, 0)
+                return
             if scenario == 'reject_tp':
                 self.assertEqual(result['status'], 'closed', result)
             elif scenario in ('unowned_entry', 'mcp_lost_entry'):

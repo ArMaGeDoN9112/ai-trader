@@ -11,7 +11,7 @@ from news_futures.storage.contracts import EventStore
 from news_futures.trading.executor import SandboxExecutor
 from news_futures.common.errors import RuntimeErrorInfo
 from news_futures.schemas.company import Account, Instrument, Market, MarketObservation, OpenPosition, Snapshot
-from news_futures.trading.execution import TRADE_STATE, reconciled_fills, verified_protection
+from news_futures.trading.execution import TRADE_STATE, protection_matches, reconciled_fills
 from news_futures.dataflows.publications import utc_now
 from news_futures.trading.terms import EntryReservation, RiskSnapshot
 
@@ -56,9 +56,7 @@ class BrokerAccount:
                 position = OpenPosition(id=entry.id, contract_id=entry.contract_id,
                                         side=entry.side, quantity=remaining)
                 stops = tuple(stop for stop in state.protection if stop.status == 'active')
-                protected = (trade['status'] == 'protected' and len(stops) == 2
-                             and verified_protection(entry, remaining, stops)
-                             == {('sl', entry.stop_loss), ('tp', entry.take_profit)})
+                protected = trade['status'] == 'protected' and protection_matches(entry, remaining, stops)
                 protection = {'status': 'confirmed' if protected else 'unconfirmed',
                               'active_ids': [stop.id for stop in stops]}
         else:

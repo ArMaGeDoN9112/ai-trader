@@ -120,7 +120,8 @@ class CheckpointLayoutTest(TestCase):
                     read_comparison=broker.read_comparison, received_at=now - timedelta(seconds=3),
                 )
                 self.assertEqual(outcome.status, 'candidate')
-        proposal, identity, _, _ = read_approval(directory / 'tool-agent')
+        with patch('news_futures.dataflows.catalog.utc_now', return_value=now):
+            proposal, identity, _, _ = read_approval(directory / 'tool-agent')
         self.assertEqual(identity, outcome.proposal.id if outcome.proposal else None)
         self.assertEqual(proposal.entry_price, 300)
         self.assertEqual([request['model'] for request in endpoint.requests], ['test/critic'])

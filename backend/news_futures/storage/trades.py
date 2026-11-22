@@ -85,10 +85,13 @@ def trade_journal(
     return [
         {'reservation': json.loads(row['terms']), 'approval': row['approval'],
          'source': row['source'], 'status': row['status'], 'reason': row['reason'],
-         'events': [{'at': event['at'], 'kind': event['kind'], 'details': event['details']}
-                    for event in journal_events(db, row['id'])]}
+         'events': row['events']}
         for row in db.exec_driver_sql("""
-            SELECT * FROM sandbox_cycles
+            SELECT terms, approval, source, status, reason, ARRAY(
+                SELECT json_build_object('at', at, 'kind', kind, 'details', details::json)
+                FROM sandbox_journal WHERE cycle_id = sandbox_cycles.id ORDER BY seq
+            ) AS events
+            FROM sandbox_cycles
             WHERE (%s::text IS NULL OR approval = %s)
             ORDER BY ordinal
         """, (approval_path, approval_path)).mappings()

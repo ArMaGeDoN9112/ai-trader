@@ -68,10 +68,15 @@ def reconciled_fills(entry: EntryReservation, state: TradeState) -> tuple[int, d
     return remaining, {fill.order_id: [fill.lots, str(fill.price_points.normalize())] for fill in fills}
 
 
-def verified_protection(entry: EntryReservation, lots: int, active: tuple[Protection, ...]) -> set[tuple[str, Decimal]]:
+def protection_matches(entry: EntryReservation, lots: int, active: tuple[Protection, ...],
+                       *, stop_loss_only: bool = False) -> bool:
     expected_side = 'sell' if entry.side == 'long' else 'buy'
-    return {(stop.kind, stop.trigger_points) for stop in active
-            if stop.lots == lots and stop.side == expected_side and stop.terms_confirmed}
+    expected = {('sl', entry.stop_loss)}
+    if not stop_loss_only:
+        expected.add(('tp', entry.take_profit))
+    verified = {(stop.kind, stop.trigger_points) for stop in active
+                if stop.lots == lots and stop.side == expected_side and stop.terms_confirmed}
+    return len(active) == len(expected) and verified == expected
 
 
 def close_requests(operations: dict[str, str]) -> list[tuple[str, str]]:

@@ -14,7 +14,7 @@ from news_futures.storage.contracts import EventStore, PublicationStore
 from news_futures.trading.risk import reserve_entry
 from news_futures.common.errors import Rejected
 from news_futures.schemas.company import CompanyProposal, EntryReason
-from news_futures.trading.execution import TRADE_STATE, TradeState, close_requests, reconciled_fills, verified_protection
+from news_futures.trading.execution import TRADE_STATE, TradeState, close_requests, protection_matches, reconciled_fills
 from news_futures.trading.sizing import MAX_RISK_DATA_AGE, fresh
 from news_futures.trading.terms import CloseIntent, EntryReservation, RiskSnapshot
 
@@ -148,8 +148,8 @@ class SandboxExecutor:
         active = tuple(stop for stop in state.protection if stop.status == 'active')
         if (not state.settled or state.active_orders or state.other_exposure or fills is None
                 or fills[0] != manual.quantity or any(stop.status == 'executed' for stop in state.protection)
-                or len(active) != 2 or len({stop.id for stop in state.protection}) != len(state.protection)
-                or verified_protection(entry, manual.quantity, active) != {('sl', entry.stop_loss), ('tp', entry.take_profit)}
+                or len({stop.id for stop in state.protection}) != len(state.protection)
+                or not protection_matches(entry, manual.quantity, active)
                 or any(fills[1].get(order) != fill for order, fill in evidence.confirmed_fills.items())):
             self._log(entry, 'reconciliation', state=asdict(state))
             return self._reject_manual(entry, manual, 'close_position_changed')
@@ -225,7 +225,6 @@ class SandboxExecutor:
             if current != confirmed:
                 self._log(entry, 'confirmed_fills', fills=current)
                 confirmed = current
-            expected = {('sl', entry.stop_loss), ('tp', entry.take_profit)}
             if not remaining and not active:
                 return self._finish(entry, 'closed' if state.entry else 'no_fill')
             sign = 1 if entry.side == 'long' else -1
@@ -234,15 +233,14 @@ class SandboxExecutor:
                          and min(entry.stop_loss, entry.take_profit) < state.entry.price_points
                          < max(entry.stop_loss, entry.take_profit))
             if remaining and not close and safe_fill and 'cancel_protection' not in operations:
-                verified = verified_protection(entry, remaining, active)
-                if len(active) == 2 and verified == expected:
+                if protection_matches(entry, remaining, active):
                     return self._finish(entry, 'protected')
                 if not state.exits and not operations.keys() & {'sl', 'tp', 'protect'}:
                     self._send(entry, operations, 'sl',
                                lambda key: self.broker.protect(entry, key, remaining, 'sl'), lots=remaining)
                     continue
                 if (not state.exits and 'sl' in operations and 'tp' not in operations
-                        and len(active) == 1 and verified == {('sl', entry.stop_loss)}):
+                        and protection_matches(entry, remaining, active, stop_loss_only=True)):
                     self._send(entry, operations, 'tp',
                                lambda key: self.broker.protect(entry, key, remaining, 'tp'), lots=remaining)
                     continue

@@ -341,10 +341,8 @@ class TBankReader:
                 STOP_STATUS + 'EXECUTED': 'executed', STOP_STATUS + 'EXPIRED': 'expired',
             }
             phase = phases[status]
-            terms_confirmed = kind == 'sl' or (
-                row.get('exchangeOrderType') == 'EXCHANGE_ORDER_TYPE_MARKET'
-                and row.get('takeProfitType') == 'TAKE_PROFIT_TYPE_REGULAR'
-            )
+            terms_confirmed = row.get('exchangeOrderType') == 'EXCHANGE_ORDER_TYPE_MARKET' and (
+                kind == 'sl' or row.get('takeProfitType') == 'TAKE_PROFIT_TYPE_REGULAR')
             protection.append(Protection(broker_id, kind, integer(row['lotsRequested']),
                                          amount(row['stopPrice']), side, phase, terms_confirmed))
             seen.add(broker_id)

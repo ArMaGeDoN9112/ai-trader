@@ -3,19 +3,30 @@
 import json
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 
 
 def write_json(path: Path, value: object) -> None:
-    with path.open('x', encoding='utf-8') as output:
-        json.dump(value, output, ensure_ascii=False, indent=2, allow_nan=False)
-        output.write('\n')
+    _publish_json(path, value, replace=False)
 
 
 def replace_json(path: Path, value: object) -> None:
-    temporary = path.with_suffix(path.suffix + '.tmp')
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + '\n', encoding='utf-8')
-    move_artifact(temporary, path, replace=True)
+    _publish_json(path, value, replace=True)
+
+
+def _publish_json(path: Path, value: object, *, replace: bool) -> None:
+    with TemporaryDirectory(dir=path.parent) as staging:
+        temporary = Path(staging) / path.name
+        with temporary.open('w', encoding='utf-8') as output:
+            json.dump(value, output, ensure_ascii=False, indent=2, allow_nan=False)
+            output.write('\n')
+        if replace:
+            move_artifact(temporary, path, replace=True)
+        elif sys.platform == 'win32':
+            move_artifact(temporary, path)
+        else:
+            path.hardlink_to(temporary)
 
 
 def move_artifact(source: Path, target: Path, *, replace: bool = False) -> None:

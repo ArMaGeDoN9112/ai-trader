@@ -78,6 +78,22 @@ class CollectionTest(unittest.IsolatedAsyncioTestCase):
                 await collect(self.transport, self.archive, self.transport.source)
         self.assertIsNone(self.archive.cursor(self.transport.source.id))
 
+    async def test_startup_processes_live_history_in_chronological_order(self) -> None:
+        since = utc_now() - timedelta(minutes=1)
+        older, newer = [replace(self.transport.original, external_id=str(i),
+                                published_at=since + timedelta(seconds=i)) for i in (1, 2)]
+        self.transport.messages = [newer, older]
+        await collect(self.transport, self.archive, self.transport.source, live_since=since)
+        self.archive.initialize_runtime()
+        self.assertEqual([row['revision'] for row in self.archive.pending_revisions()],
+                         [older.revision_key(), newer.revision_key()])
+
+    async def test_unfinished_difference_requires_cursor_progress(self) -> None:
+        await collect(self.transport, self.archive, self.transport.source)
+        self.transport.differences = [Difference(10, [], final=False)]
+        with self.assertRaisesRegex(ValueError, 'channel_cursor_stalled'):
+            await collect(self.transport, self.archive, self.transport.source)
+
     async def test_too_long_recovers_available_history_and_marks_lost_editions(self) -> None:
         transport = self.transport
         await collect(transport, self.archive, transport.source)

@@ -1,6 +1,5 @@
 """Assemble the manual trading command for the selected T-Bank sandbox account."""
 
-from contextlib import closing
 from pathlib import Path
 from typing import Literal
 
@@ -32,7 +31,6 @@ def run_sandbox_trade(
                 if result['status'] == 'idle':
                     broker.require_open_account()
                 return result
-            archive = Archive(publications)
-            with closing(archive.db):
+            with Archive(publications) as archive:
                 return executor.start(archive, approval, allowed_contracts={contract_id},
                                       allow_independent_stops=allow_independent_stops)

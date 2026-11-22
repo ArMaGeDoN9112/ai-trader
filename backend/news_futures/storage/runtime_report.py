@@ -1,6 +1,5 @@
 """Read decisions, broker status and trace artifacts for the CLI."""
 
-from contextlib import closing
 import json
 from pathlib import Path
 from typing import Any
@@ -18,8 +17,7 @@ def runtime_report(config: Path, decision: str | None) -> dict[str, Any]:
     settings = load_settings(config)
     if not archive_exists(settings.publications, 'runtime_status'):
         raise RuntimeErrorInfo('Сначала запустите serve для этого каталога данных.')
-    archive = Archive(settings.publications)
-    with closing(archive.db), EventArchive(settings.events) as events:
+    with Archive(settings.publications) as archive, EventArchive(settings.events) as events:
         if decision is None:
             status = archive.db.exec_driver_sql('SELECT data FROM runtime_status WHERE id = 1').mappings().fetchone()
             return {

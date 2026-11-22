@@ -6,7 +6,7 @@ from contextlib import AbstractContextManager
 from datetime import datetime, timedelta
 import json
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
 from typing import Any
 
 from news_futures.agents.routing import DecisionsSettings, RoutingModel
@@ -55,6 +55,7 @@ class Runtime:
         self.on_controls = on_controls
         self.pause_version: str | None = None
         self.stop = Event()
+        self._refresh_lock = Lock()
         self.failed = False
         self.sources_ready = False
         self.position: OpenPosition | None = None
@@ -87,7 +88,7 @@ class Runtime:
         self.operator.finish_close(intent.request_id, 'rejected', reason)
 
     def refresh(self) -> None:
-        with self.storage.publications() as archive, self.storage.events() as events:
+        with self._refresh_lock, self.storage.publications() as archive, self.storage.events() as events:
             self._pause()
             self._manual_close(events)
             self.refresh_broker(archive, events)
