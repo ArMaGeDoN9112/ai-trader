@@ -9,6 +9,7 @@ from pathlib import Path
 from threading import Event
 from typing import Any
 
+from news_futures.agents.routing import DecisionsSettings, RoutingModel
 from news_futures.dataflows.catalog import catalog_contracts
 from news_futures.config import RuntimeSettings, cycle_inputs, groq_models, role_models
 from news_futures.brokers.contracts import BrokerReader, MarketReading, SandboxBroker
@@ -185,7 +186,8 @@ class Runtime:
             aggregator: Aggregator = saved.get('aggregator', settings.chat_aggregator)
             if aggregator == 'groq':
                 models = saved.get('groq_models') or groq_models(settings)
-            inputs = cycle_inputs(settings, models, aggregator=aggregator)
+            routing = RoutingModel.model_validate(saved['routing']) if 'routing' in saved else None
+            inputs = cycle_inputs(settings, models, aggregator=aggregator, routing=routing)
             directory.mkdir(parents=True, exist_ok=True)
             replace_json(directory / 'runtime.json', settings.model_dump(mode='json'))
             replace_json(directory / 'publication.json', publication)
@@ -200,7 +202,9 @@ class Runtime:
             result['inputs_saved'] = True
             archive.save_result(result)
             if self.on_controls is not None:
-                self.on_controls(models=role_models(inputs), aggregator=aggregator)
+                applied_routing = DecisionsSettings.model_validate_json(inputs['decisions'])
+                self.on_controls(models=role_models(inputs), aggregator=aggregator,
+                                 routing=applied_routing.model_dump(include={'model', 'transport'}))
         catalog = (directory / 'catalog.json').read_bytes()
         futures_path = directory / 'futures-catalog.json'
         try:

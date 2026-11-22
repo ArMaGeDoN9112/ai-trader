@@ -416,6 +416,31 @@ class OperatorTest(unittest.TestCase):
                 self.assertEqual(trace['status'], status)
                 self.assertEqual(trace['steps'][0]['kind'], 'publication')
 
+    def test_expired_routing_does_not_leave_a_processing_step(self) -> None:
+        now = utc_now()
+        source = 'telegram:42'
+        publication = Publication(source, '1', 'https://t.me/source/1', 'Тестовая новость', now, now)
+        revision = publication.revision_key()
+        route = self.root / 'decisions' / revision / 'route'
+        route.mkdir(parents=True)
+        replace_json(route / 'category.json', {'status': 'completed', 'at': now.isoformat(),
+                                               'candidates': ['company']})
+        archive = Archive(self.root / 'publications')
+        with closing(archive.db):
+            archive.initialize_runtime()
+            archive.save_batch(source, 1, [publication])
+            result = {'revision': revision, 'stage': 'route', 'at': now.isoformat()}
+            for status, steps in (
+                ('processing', ['publication', '0/route-category', 'outcome', '0/route']),
+                ('skipped', ['publication', '0/route-category', 'outcome']),
+            ):
+                archive.save_result(result | {'status': status, 'reason': 'signal_deadline' if status == 'skipped' else None})
+                code, body = self.request('GET', '/api/trace?revision=' + revision,
+                                          **{'X-Operator-Session': self.session})
+                self.assertEqual(code, 200)
+                trace = json.loads(body)
+                self.assertEqual([step['id'] for step in trace['steps']], steps)
+
     def test_only_saved_bindings_reach_the_company_and_decision_views(self) -> None:
         revision, unlinked, _ = self.save_news()
         session = {'X-Operator-Session': self.session}
@@ -706,6 +731,16 @@ class OperatorTest(unittest.TestCase):
             worker._update(json.dumps({'aggregator': 'groq', 'models': saved['models'] | saved['groq_models']}).encode(), '')
             expect('Array.from(document.querySelectorAll(".facts dt")).some(term => '
                    'term.textContent === "Агрегатор чат-моделей" && term.nextElementSibling.textContent === "Groq")')
+            expect('document.querySelector("#routing-transport").value === "decisions"')
+            evaluate('((field) => { field.value = "chat"; field.dispatchEvent(new Event("change", {bubbles:true})); })'
+                     '(document.querySelector("#routing-transport"))')
+            evaluate('((field) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set'
+                     '.call(field, "test/route:free"); field.dispatchEvent(new Event("input", {bubbles:true})); })'
+                     '(document.querySelector("#routing-model"))')
+            evaluate('document.querySelector(".save-bar .primary").click()')
+            until(lambda: worker.controls_state.saved().get('routing') == {'model': 'test/route:free', 'transport': 'chat'})
+            expect('document.querySelector(".save-bar .primary").disabled && '
+                   'document.querySelector("#routing-model").value === "test/route:free"')
             evaluate('location.hash = "#testing"')
             expect('document.querySelector("#test-news-text") !== null')
             evaluate('((field) => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set'

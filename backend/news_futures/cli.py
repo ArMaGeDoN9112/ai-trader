@@ -1,4 +1,5 @@
 import argparse
+from functools import partial
 import json
 import logging
 from pathlib import Path
@@ -34,7 +35,7 @@ def main() -> int:
     replay_command.add_argument('decisions', type=Path)
     replay_command.add_argument('--quotes', type=Path, required=True)
     replay_command.add_argument('--max-outcome-lag-seconds', type=int, required=True)
-    route_command = commands.add_parser('route', help='Привязки публикации к компаниям через OpenRouter Decisions')
+    route_command = commands.add_parser('route', help='Привязки публикации к компаниям через OpenRouter')
     route_command.add_argument('directory', nargs='?', type=Path)
     route_command.add_argument('--publication', type=Path, required=True)
     route_command.add_argument('--catalog', type=Path, required=True)
@@ -202,16 +203,18 @@ def main() -> int:
         if args.command == 'route':
             try:
                 from news_futures.llm_clients.decisions import choices
-                from news_futures.agents.routing import route_publication
+                from news_futures.agents.routing import DecisionsSettings, route_publication
                 directory = args.directory or Path('.local/news-futures-05') / str(uuid4())
-                trace = route_publication(args.config, args.publication, args.catalog, directory, decisions=choices)
+                routing = DecisionsSettings.model_validate_json(args.config.read_bytes())
+                trace = route_publication(routing, args.publication, args.catalog, directory,
+                                          decisions=partial(choices, transport=routing.transport))
                 print(json.dumps({
                     'status': trace['status'], 'error': trace['error'],
                     'trace_file': str((directory / 'trace.json').resolve()),
                 }, ensure_ascii=False, indent=2))
                 return 0 if trace['status'] == 'completed' else 1
             except Exception as error:
-                print(f'OpenRouter Decisions: {type(error).__name__}. См. docs/runtime.md.', file=sys.stderr)
+                print(f'Маршрутизация OpenRouter: {type(error).__name__}. См. docs/runtime.md.', file=sys.stderr)
                 return 1
         if args.command == 'entry-reason':
             from news_futures.common.errors import StorageError

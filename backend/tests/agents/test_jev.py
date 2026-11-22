@@ -1,3 +1,5 @@
+import asyncio
+from collections.abc import AsyncIterator
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,6 +15,40 @@ from tests.support.routing import answer
 
 
 class JevTests(unittest.TestCase):
+    def test_keepalive_body_cannot_extend_the_routing_timeout(self) -> None:
+        class Keepalive(httpx.AsyncByteStream):
+            async def __aiter__(self) -> AsyncIterator[bytes]:
+                for _ in range(20):
+                    await asyncio.sleep(0.02)
+                    yield b' '
+                raise AssertionError('response was not cancelled')
+
+        network = httpx.MockTransport(lambda _: httpx.Response(200, stream=Keepalive()))
+        with choices(network, 'test-key', transport='chat') as choose:
+            result = choose('test/router:free', {}, {}, {}, timeout=0.08)
+        self.assertEqual(result.error, 'openrouter_timeout')
+
+    def test_chat_rejects_invalid_choices_without_using_decisions(self) -> None:
+        questions = {'topic': {'criteria': {'related': 'A link', 'unrelated': 'No link'}}}
+        valid = {'type': 'choice', 'choice': 'related', 'confidence': 1.0,
+                 'probabilities': {'related': 1.0, 'unrelated': 0.0}}
+        for finish, responses in (
+            ('length', {'topic': valid}),
+            ('stop', {'other': valid}),
+            ('stop', {'topic': valid | {'probabilities': {'related': 0.1, 'unrelated': 0.9}}}),
+        ):
+            with self.subTest(finish=finish, responses=responses):
+                def reply(request: httpx.Request) -> httpx.Response:
+                    self.assertEqual(request.url.path, '/api/v1/chat/completions')
+                    return httpx.Response(200, json={
+                        'id': 'answer', 'model': 'test/router:free', 'provider': 'Test',
+                        'choices': [{'finish_reason': finish, 'message': {'content': json.dumps(responses)}}],
+                    })
+                with choices(httpx.MockTransport(reply), 'test-key', transport='chat') as choose:
+                    result = choose('test/router:free', questions, {}, {'topic': 'topic'}, timeout=2)
+                self.assertEqual(result.error, 'invalid_decision')
+                self.assertEqual(result.answers, {})
+
     def test_category_limits_company_requests_and_keeps_mentions_and_the_position(self) -> None:
         with TemporaryDirectory() as temp:
             root = Path(temp)
@@ -58,9 +94,9 @@ class JevTests(unittest.TestCase):
                     answers = {key: answer('none') for key in body['questions']}
                 return httpx.Response(200, json={'model': body['model'], 'id': 'decision', 'answers': answers})
 
-            with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-                trace = route_publication(config, publication, catalog, root / 'run', decisions=lambda: choices(client, 'secret'),
-                                          futures_catalog=futures, position_company='asset-3')
+            trace = route_publication(config, publication, catalog, root / 'run',
+                                      decisions=lambda: choices(httpx.MockTransport(respond), 'secret'),
+                                      futures_catalog=futures, position_company='asset-3')
             self.assertEqual(len(requests), 2)
             self.assertEqual(trace['candidate_count'], 3)
             self.assertEqual(trace['links'], [])
@@ -70,9 +106,9 @@ class JevTests(unittest.TestCase):
             self.assertEqual(category['selected'], ['oil'])
             self.assertEqual(category['candidates'], ['asset-0', 'asset-2', 'asset-3'])
 
-            with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(502))) as client:
-                failed = route_publication(config, publication, catalog, root / 'failed', decisions=lambda: choices(client, 'secret'),
-                                           futures_catalog=futures)
+            failed = route_publication(config, publication, catalog, root / 'failed',
+                                       decisions=lambda: choices(httpx.MockTransport(lambda _: httpx.Response(502)), 'secret'),
+                                       futures_catalog=futures)
             self.assertEqual(failed['error'], 'http_502')
             self.assertEqual(failed['batches'], [])
             self.assertEqual(json.loads((root / 'failed' / 'category.json').read_bytes())['status'], 'failed')
@@ -101,13 +137,13 @@ class JevTests(unittest.TestCase):
                     },
                 })
 
-            with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-                first = route_publication(config, publication, catalog, root / 'first', decisions=lambda: choices(client, 'secret'))
-                self.assertEqual(requested_models, ['typesafe/jev-1.14'] * 3)
-                self.assertEqual(requested_tickers, [f'T{i}' for i in range(5)])
-                self.assertEqual([(link['company_id'], link['kind']) for link in first['links']],
-                                 [('asset-4', 'direct')])
-                second = route_publication(config, publication, catalog, root / 'second', decisions=lambda: choices(client, 'secret'))
+            network = httpx.MockTransport(respond)
+            first = route_publication(config, publication, catalog, root / 'first', decisions=lambda: choices(network, 'secret'))
+            self.assertEqual(requested_models, ['typesafe/jev-1.14'] * 3)
+            self.assertEqual(requested_tickers, [f'T{i}' for i in range(5)])
+            self.assertEqual([(link['company_id'], link['kind']) for link in first['links']],
+                             [('asset-4', 'direct')])
+            second = route_publication(config, publication, catalog, root / 'second', decisions=lambda: choices(network, 'secret'))
             self.assertEqual(requested_models[3:], ['typesafe/jev-1.13'] * 3)
             self.assertNotEqual(first['settings_version'], second['settings_version'])
 
@@ -139,9 +175,8 @@ class JevTests(unittest.TestCase):
                             'usage': {'cost': 0.01, 'input_tokens': 'invalid'}, 'answers': answers,
                         })
 
-                    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-                        result = route_publication(config, publication, catalog, root / name,
-                                                   decisions=lambda: choices(client, 'fake secret'))
+                    result = route_publication(config, publication, catalog, root / name,
+                                               decisions=lambda: choices(httpx.MockTransport(respond), 'fake secret'))
                     self.assertEqual(result['error'], expected_error)
                     self.assertEqual(result['status'], 'failed' if expected_error else 'completed')
                     if name == 'uncertain':
@@ -167,8 +202,8 @@ class JevTests(unittest.TestCase):
                     'answers': {key: answer('direct') for key in json.loads(request.content)['questions']},
                 })
 
-            with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-                trace = route_publication(config, publication, catalog, root / 'run', decisions=lambda: choices(client, 'secret'))
+            trace = route_publication(config, publication, catalog, root / 'run',
+                                      decisions=lambda: choices(httpx.MockTransport(respond), 'secret'))
             self.assertEqual(trace['status'], 'failed')
             self.assertIsNone(trace['links'])
             self.assertEqual(trace['cost_usd'], 0.02)
@@ -224,9 +259,8 @@ class JevTests(unittest.TestCase):
                     ], strict=True)),
                 })
 
-            with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-                trace = route_publication(config, publication, catalog, root / 'run',
-                                          decisions=lambda: choices(client, 'test-key'))
+            trace = route_publication(config, publication, catalog, root / 'run',
+                                      decisions=lambda: choices(httpx.MockTransport(respond), 'test-key'))
             self.assertEqual(trace['status'], 'completed')
             links = trace['links']
             self.assertEqual([(link['company_id'], link['kind']) for link in links],

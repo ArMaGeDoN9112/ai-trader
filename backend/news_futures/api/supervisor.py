@@ -262,6 +262,8 @@ class Worker:
                 self.preferences.active['models'] = models
                 if event.get('aggregator') in ('openrouter', 'groq'):
                     self.preferences.active['aggregator'] = event['aggregator']
+                if isinstance(event.get('routing'), dict):
+                    self.preferences.active['routing'] = event['routing']
                 self.preferences.models_at = utc_now().isoformat()
         failure = event.get('failure')
         return failure if isinstance(failure, str) and failure in FAILURES else reason

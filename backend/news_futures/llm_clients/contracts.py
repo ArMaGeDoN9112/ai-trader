@@ -14,6 +14,7 @@ from news_futures.schemas.contracts import RoleSettings
 
 
 ChatModel = Callable[[RoleSettings], BaseChatModel]
+DecisionsTransport = Literal['decisions', 'chat']
 Nonempty = Annotated[str, Field(min_length=1)]
 Probability = Annotated[float, Field(ge=0, le=1)]
 
@@ -77,7 +78,11 @@ class Choose(Protocol):
 Decisions = Callable[[], AbstractContextManager[Choose]]
 
 
+class DecisionsFactory(Protocol):
+    def __call__(self, *, transport: DecisionsTransport) -> AbstractContextManager[Choose]: ...
+
+
 @dataclass(frozen=True)
 class AnalysisModels:
     chat: ChatModel
-    decisions: Decisions
+    decisions: DecisionsFactory

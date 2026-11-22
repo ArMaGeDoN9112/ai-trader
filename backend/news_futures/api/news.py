@@ -376,9 +376,12 @@ def trace_view(root: Path, account: str, key: str) -> dict[str, Any] | None:
                  output=fields(call, 'output', 'arguments', 'tool', 'tool_call_id', 'error', 'requested_model', 'actual_model',
                                'provider', 'latency_ms', 'cost', 'usage', 'handoff_to'))
         for route in route_attempts(directory):
+            running = route.name == 'route' and result.get('status') == 'processing'
             category_path = route / 'category.json'
             category = artifact(category_path)
             if category:
+                if category['status'] == 'processing' and not running:
+                    category['status'] = 'skipped'
                 step(f'0/{route.name}-category', 'category', category['status'],
                      at=category.get('at'), saved_at=when(category_path, {}) or None,
                      output=category)
@@ -388,9 +391,11 @@ def trace_view(root: Path, account: str, key: str) -> dict[str, Any] | None:
             record = artifact(path)
             routed |= bool(record.get('links'))
             batches = [artifact(path) for path in sorted(route.glob('batch-*.json'))] or record.get('batches', [])
+            if not record and not batches and not running:
+                continue
             catalog = artifact(route / 'catalog.json')
-            step(f'0/{route.name}', 'route', record.get('status', 'processing'),
-                 at=record.get('at'), saved_at=when(path, {}) or None,
+            step(f'0/{route.name}', 'route', record.get('status', 'processing' if running else 'skipped'),
+                 at=record.get('at') or (batches[-1].get('at') if batches else None), saved_at=when(path, {}) or None,
                  input={'publication': publication, 'companies': {
                      company: catalog[company] for batch in batches for company in batch.get('company_ids', [])
                      if company in catalog

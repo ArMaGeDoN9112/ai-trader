@@ -1,4 +1,4 @@
-"""Route a saved publication against the selected catalog via OpenRouter Decisions."""
+"""Route a saved publication against the selected catalog via OpenRouter."""
 
 from functools import partial
 from hashlib import sha256
@@ -13,7 +13,7 @@ from langsmith import tracing_context
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from news_futures.dataflows.catalog import Company, catalog_rows, load_catalog
-from news_futures.llm_clients.contracts import BatchDecision, Choose, Decisions
+from news_futures.llm_clients.contracts import BatchDecision, Choose, Decisions, DecisionsTransport
 from news_futures.common.artifacts import replace_json, write_json
 from news_futures.common.errors import CredentialsError
 from news_futures.dataflows.catalog import listed_futures
@@ -41,9 +41,13 @@ class Input(BaseModel):
     model_config = ConfigDict(strict=True, str_strip_whitespace=True)
 
 
-class DecisionsSettings(Input):
+class RoutingModel(Input):
     model_config = ConfigDict(extra='forbid', frozen=True)
-    model: str = Field(pattern=r'^[\w.-]+/[\w.-]+(?::free)?$')
+    model: str = Field(max_length=200, pattern=r'^[\w.-]+/[\w.-]+(?::free)?$')
+    transport: DecisionsTransport = 'decisions'
+
+
+class DecisionsSettings(RoutingModel):
     timeout_ms: int = Field(default=60000, gt=0)
     batch_size: int = Field(default=40, ge=1, le=100)
     min_relevance: Probability = 0.5
@@ -223,13 +227,13 @@ def select_candidates(choose: Choose, model: str, text: str, company_catalog: by
 
 
 def route_publication(
-    config: Path, publication_path: Path, catalog_path: Path, directory: Path, *,
+    config: Path | DecisionsSettings, publication_path: Path, catalog_path: Path, directory: Path, *,
     decisions: Decisions,
     futures_catalog: Path | None = None, position_company: str | None = None,
 ) -> dict[str, Any]:
     """Keep publication, catalog and settings fixed for the whole routing cycle."""
-    settings = DecisionsSettings.model_validate_json(config.read_bytes())
-    snapshot = settings.model_dump(mode='json')
+    settings = DecisionsSettings.model_validate_json(config.read_bytes()) if isinstance(config, Path) else config
+    snapshot = settings.model_dump(mode='json', exclude={'transport'} if settings.transport == 'decisions' else None)
     settings_version = sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
     original = publication_path.read_bytes()
     publication_record = json.loads(original)
@@ -335,7 +339,7 @@ def route_publication(
     trace = {
         'at': utc_now().isoformat(),
         **source, 'links': state['links'], 'batches': state['batches'], 'error': state['error'],
-        'mode': 'openrouter_decisions',
+        'mode': 'openrouter_decisions' if settings.transport == 'decisions' else 'openrouter_chat',
         'status': 'failed' if state['error'] else 'completed',
         'settings_version': settings_version, 'requested_model': settings.model,
         'actual_model': models[0] if len(models) == 1 else None,

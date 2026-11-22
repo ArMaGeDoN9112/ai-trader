@@ -5,6 +5,7 @@ import { Empty, Facts, Notice, Panel } from './ui';
 
 const roles = [['analyst', 'Аналитик'], ['critic', 'Критик']];
 const aggregators = { openrouter: 'OpenRouter', groq: 'Groq' };
+const routingTransports = { decisions: 'System One', chat: 'Chat Completions' };
 const lines = value => value.split('\n').map(line => line.trim()).filter(Boolean);
 
 export function Settings({ settings, status, online, busy, command, error }) {
@@ -12,14 +13,15 @@ export function Settings({ settings, status, online, busy, command, error }) {
   if (!settings) return <Panel title="Конфигурация" icon={SlidersHorizontal}><Empty>Загрузка настроек…</Empty></Panel>;
   const { saved, active, changed_at, models_at, profile_at } = settings;
   const values = draft || { mode: saved.mode, channels: saved.channels.join('\n'),
-    aggregator: saved.aggregator, models: saved.models, groq_models: saved.groq_models };
+    aggregator: saved.aggregator, models: saved.models, groq_models: saved.groq_models, routing: saved.routing };
   const set = (field, value) => setDraft({ ...values, base: draft?.base || saved, [field]: value });
+  const setRouting = (field, value) => set('routing', { ...values.routing, [field]: value });
   const restart = JSON.stringify(active.channels) !== JSON.stringify(saved.channels);
   const activeModels = roles.map(([id, name]) => [name, <span className="mono">{active.models[id]}</span>]);
   return <form className="stack" onSubmit={async event => {
     event.preventDefault();
     const result = await command('settings', { base: draft?.base || saved, mode: values.mode, channels: lines(values.channels),
-      aggregator: values.aggregator, models: values.models, groq_models: values.groq_models });
+      aggregator: values.aggregator, models: values.models, groq_models: values.groq_models, routing: values.routing });
     if (result) setDraft(null);
   }}>
     <div className="settings-grid">
@@ -42,14 +44,25 @@ export function Settings({ settings, status, online, busy, command, error }) {
         {restart && <Notice>Настройки профиля сохранены. Для применения перезапустите обработчик.</Notice>}
       </Panel>
     </div>
-    <Panel title="Модели ролей" icon={Bot} hint="Настройки чат-моделей применяются со следующей редакции без перезапуска">
+    <Panel title="Модели ролей" icon={Bot} hint="Настройки моделей применяются со следующей редакции без перезапуска">
       <div className="settings-grid">
         <div><h3 className="subheading">Применённые модели</h3><Facts rows={[
           ['Агрегатор чат-моделей', models_at ? aggregators[active.aggregator] : '—'],
-          ['OpenRouter Decisions', <span className="mono">{active.models.decisions}</span>],
+          ['Маршрутизация', <span className="mono">{active.routing.model}</span>],
+          ['API маршрутизации', routingTransports[active.routing.transport]],
           ...activeModels, ['Применено', time(models_at)],
         ]} /></div>
         <div className="stack compact">
+          <label className="field">API маршрутизации OpenRouter<select id="routing-transport"
+            value={values.routing.transport} aria-invalid={error === 'invalid_routing'}
+            onChange={event => setRouting('transport', event.target.value)}>
+            {Object.entries(routingTransports).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+          </select></label>
+          <label className="field">Модель маршрутизации
+            <input id="routing-model" spellCheck={false} value={values.routing.model} required maxLength={200}
+              aria-invalid={error === 'invalid_routing'} onChange={event => setRouting('model', event.target.value.trim())} />
+          </label>
+          {values.routing.transport === 'chat' && <p className="muted">Укажите ID модели с поддержкой JSON Schema.</p>}
           <label className="field">Агрегатор чат-моделей<select id="chat-aggregator" value={values.aggregator}
             aria-invalid={['invalid_aggregator', 'invalid_groq_credentials'].includes(error)}
             onChange={event => set('aggregator', event.target.value)}>

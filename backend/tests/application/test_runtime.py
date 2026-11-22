@@ -145,9 +145,9 @@ class RuntimeAcceptance(RiskFixture):
         self.category_requests: list[dict[str, Any]] = []
         self.instrument_requests: list[dict[str, Any]] = []
         self.instrument_choice = 'contract_0'
-        jev_client = self.enterContext(httpx.Client(transport=httpx.MockTransport(self.jev_reply)))
+        jev_network = httpx.MockTransport(self.jev_reply)
         self.enterContext(patch('news_futures.llm_clients.decisions.request_choices',
-                                side_effect=lambda _client, *args, **kw: request_choices(jev_client, *args, **kw)))
+                                side_effect=lambda _network, *args, **kw: request_choices(jev_network, *args, **kw)))
         self.catalog = self.root / 'catalog.json'
         write_json(self.catalog, {'operations': {'catalog': {'availability': 'available', 'data': [
             {'company_id': company, 'company_name': company.upper(), 'ticker': company.upper(),
@@ -765,6 +765,64 @@ class RuntimeAcceptance(RiskFixture):
         self.assertEqual([call['provider'] for call in decision['agent']['calls'] if call.get('provider')], ['Groq'] * 4)
         self.assertEqual(applied[-1]['aggregator'], 'groq')
         self.assertEqual(applied[-1]['models']['decisions'], 'parallel/decisions-fast:free')
+
+    def test_panel_routing_model_uses_chat_completions_for_each_stage(self) -> None:
+        settings = load_settings(self.profile)
+        controls = OperatorState(self.root)
+        preferences = Preferences(settings, ['markettwits'], controls)
+        saved = preferences.saved()
+        model = 'nvidia/nemotron-3.5-super-vl:free'
+        with self.assertRaisesRegex(ValueError, 'invalid_routing'):
+            preferences.save(saved | {'base': saved, 'routing': {'model': model, 'transport': 'unknown'}},
+                             stopped=False)
+        preferences.save(saved | {'base': saved, 'routing': {'model': model, 'transport': 'chat'}}, stopped=False)
+        incoming = self.news(self.market, 'SBER raised its profit forecast.')
+        endpoint = ScriptedEndpoint([{'status': 'skip', 'reason': 'Synthetic test.', 'company_id': None}])
+        requests: list[list[str]] = []
+
+        def reply(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(str(request.url), 'https://openrouter.ai/api/v1/chat/completions')
+            body = json.loads(request.content)
+            self.assertEqual(body['model'], model)
+            self.assertEqual(body['reasoning'], {'enabled': False})
+            self.assertEqual(body['provider'], {'require_parameters': True, 'allow_fallbacks': False})
+            data = json.loads(body['messages'][1]['content'])
+            schema = body['response_format']['json_schema']
+            self.assertTrue(schema['strict'])
+            self.assertEqual(schema['schema']['required'], list(data['questions']))
+            requests.append(list(data['questions']))
+            choices_by_question = {}
+            for key, question in data['questions'].items():
+                criteria = question['criteria']
+                selected = next(iter(criteria)) if key != 'company_1' else 'none'
+                choices_by_question[key] = {'type': 'choice', 'choice': selected, 'confidence': 1.0,
+                                            'probabilities': {option: float(option == selected) for option in criteria}}
+            return httpx.Response(200, json={
+                'model': model, 'id': 'chat-route', 'provider': 'TestProvider',
+                'usage': {'prompt_tokens': 21, 'completion_tokens': 13, 'cost': 0},
+                'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps(choices_by_question)}}],
+            })
+
+        applied: list[dict[str, Any]] = []
+        archive = Archive(settings.publications)
+        with closing(archive.db):
+            archive.initialize_runtime()
+            archive.save_batch(incoming.source, self.market.pts, [incoming])
+        network = httpx.MockTransport(reply)
+        with (patch('news_futures.llm_clients.decisions.request_choices', wraps=request_choices), patch('builtins.print')):
+            runtime = Runtime(settings, lambda *_: self.broker, None, models=AnalysisModels(
+                endpoint.model, lambda *, transport: choices(network, 'test-key', transport=transport),
+            ), storage=PostgresRuntimeStorage(settings), read_limit=limit_broker_read,
+                              on_controls=lambda **event: applied.append(event), started_at=self.started_at)
+            runtime.process()
+        report = self.report(incoming)
+        self.assertEqual(report['result']['stage'], 'agent', report['result'])
+        self.assertEqual(requests, [['category_financial'], ['company_0', 'company_1'], ['instrument']])
+        self.assertEqual(applied[-1]['routing'], {'transport': 'chat', 'model': model})
+        directory = self.root / 'decisions' / incoming.revision_key()
+        trace = json.loads((directory / 'route/trace.json').read_bytes())
+        self.assertEqual(trace['mode'], 'openrouter_chat')
+        self.assertEqual(trace['batches'][0]['usage'], {'input_tokens': 21, 'output_tokens': 13, 'cost': 0})
 
     def test_failed_reconciliation_keeps_the_last_confirmed_broker_state(self) -> None:
         self.sandbox()

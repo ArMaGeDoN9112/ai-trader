@@ -113,7 +113,7 @@ python -m news_futures replay ../.local/runtime/decisions --quotes history.jsonl
 ## Настройки
 
 - [Профиль](../config/runtime.example.json): режим, счёт, каталог, `data_dir`, интервалы и лимиты агента. Пути считаются от файла профиля; его правки требуют перезапуска.
-- [Decisions](../backend/news_futures/defaults/decisions-model.json): один `model` для категорий, компаний и выбора фьючерса. По умолчанию `parallel/decisions-fast:free`; при ошибке запасная модель не вызывается. Для своего профиля скопируй файл в `.local` и укажи его в поле `decisions`. Панель отображает эту модель, а изменения в панели относятся только к чат-ролям.
+- [Маршрутизация](../backend/news_futures/defaults/decisions-model.json) использует одну модель OpenRouter для категорий, компаний и выбора фьючерса. В панели **Настройки → Модели ролей** укажи API и ID модели. **System One** (`transport: "decisions"`) по умолчанию использует `parallel/decisions-fast:free`. Для **Chat Completions** (`transport: "chat"`) укажи конкретный ID модели с поддержкой строгой JSON Schema, включая варианты `:free`. В режиме Chat Completions вероятности оценивает сама модель. Для CLI те же поля `transport` и `model` задаются в файле `decisions` профиля или в `route --config`.
 - Чат-роли: [OpenRouter](../backend/news_futures/defaults/openrouter-models.json) или [Groq](../backend/news_futures/defaults/groq-models.json); отдельная модель координатора задаётся в `coordinator`. Модели фиксируются на редакцию, изменения применяются к следующей.
 - Остальные справочники: [каналы Telegram](../backend/news_futures/defaults/telegram-sources.json), [категории фьючерсов](../backend/news_futures/defaults/futures-categories.json), [лимиты риска](../backend/news_futures/defaults/risk-policy.json).
 
@@ -121,7 +121,7 @@ python -m news_futures replay ../.local/runtime/decisions --quotes history.jsonl
 | --- | --- |
 | `mode` | `observation`; `sandbox` разрешает только программный контур песочницы |
 | `order_transport` | `rest`; `mcp` требует подтверждённых sandbox bindings |
-| `chat_aggregator` | `openrouter`; `groq` относится к чат-ролям, Decisions остаётся отдельным контрактом |
+| `chat_aggregator` | `openrouter` или `groq` для аналитика и критика |
 | `signal_timeout_seconds` | 60 секунд от получения новости |
 | `futures_refresh_seconds` | 86400 секунд между обновлениями каталога |
 | `broker_refresh_seconds` | 15 секунд между сверками брокера |

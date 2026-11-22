@@ -8,7 +8,7 @@ from pydantic import Field
 
 from news_futures.dataflows.catalog import load_catalog
 from news_futures.agents.calendar import CALENDAR, EventCalendar
-from news_futures.agents.routing import DecisionsSettings
+from news_futures.agents.routing import DecisionsSettings, RoutingModel
 from news_futures.agents.analysis import AgentLimits
 from news_futures.common.errors import RuntimeErrorInfo
 from news_futures.common.paths import DECISIONS_SETTINGS, FUTURES_CATEGORIES, GROQ_SETTINGS, REVIEW_SETTINGS, TELEGRAM_SOURCES
@@ -86,7 +86,7 @@ def groq_models(settings: RuntimeSettings) -> dict[str, str]:
 
 
 def cycle_inputs(settings: RuntimeSettings, models: dict[str, str] | None = None, *,
-                 aggregator: Aggregator | None = None) -> dict[str, bytes]:
+                 aggregator: Aggregator | None = None, routing: RoutingModel | None = None) -> dict[str, bytes]:
     inputs = {}
     for field, validate in (
         ('catalog', load_catalog), ('decisions', DecisionsSettings.model_validate_json),
@@ -104,6 +104,10 @@ def cycle_inputs(settings: RuntimeSettings, models: dict[str, str] | None = None
     except (OSError, ValueError) as error:
         raise RuntimeErrorInfo('Проверьте файл настройки events_calendar.') from error
     inputs['events-calendar'] = calendar
+    if routing is not None:
+        decisions = json.loads(inputs['decisions']) | routing.model_dump()
+        DecisionsSettings.model_validate(decisions)
+        inputs['decisions'] = json.dumps(decisions).encode()
     if models is None and aggregator is None:
         return inputs
     options = json.loads(inputs['review'])

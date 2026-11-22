@@ -198,7 +198,7 @@ function RoutingEvidence({ step, news }) {
   return <>
     {failed ? <Notice error>{failure ? label(failure) + '. Проверка прервана.' : 'Проверка прервана.'}</Notice>
       : finished ? <p>{links?.length ? 'Найденные связи' : 'Связей с компаниями не найдено.'}</p>
-        : <p>Проверка ещё не завершена.</p>}
+        : <p>{step.status === 'skipped' ? 'Проверка прервана.' : 'Проверка ещё не завершена.'}</p>}
     {!failed && links?.length > 0 && <ul className="routing-links">
       {links.map(link => {
         const company = step.input?.companies?.[link.company_id] || news.companies[link.company_id];

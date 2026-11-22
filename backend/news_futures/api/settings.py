@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import json
 from typing import Any
 
+from news_futures.agents.routing import DecisionsSettings, RoutingModel
 from news_futures.credentials import load_token
 from news_futures.api.news import read_archive
 from news_futures.storage.database import has_table
@@ -26,10 +27,13 @@ class Preferences:
     def __init__(self, settings: RuntimeSettings, channels: list[str], state: OperatorState):
         self.base = settings
         self.state = state
-        models = role_models(cycle_inputs(settings))
-        self.decisions_model = models.pop('decisions')
+        inputs = cycle_inputs(settings)
+        models = role_models(inputs)
+        models.pop('decisions')
+        routing = DecisionsSettings.model_validate_json(inputs['decisions'])
         self.default: dict[str, Any] = {'mode': settings.mode, 'channels': channels,
                                        'models': models, 'aggregator': settings.chat_aggregator,
+                                       'routing': routing.model_dump(include={'model', 'transport'}),
                                        'groq_models': groq_models(settings)}
         self.active = self.initial_active(self.saved())
         self.profile_at: str | None = None
@@ -37,7 +41,7 @@ class Preferences:
 
     def initial_active(self, values: dict[str, Any]) -> dict[str, Any]:
         key = 'groq_models' if values['aggregator'] == 'groq' else 'models'
-        return values | {'models': values[key] | {'decisions': self.decisions_model}}
+        return values | {'models': values[key] | {'decisions': values['routing']['model']}}
 
     def saved(self, values: dict[str, Any] | None = None) -> dict[str, Any]:
         if values is None:
@@ -116,7 +120,11 @@ class Preferences:
             if (not isinstance(choices, dict) or choices.keys() != set(CHAT_ROLES)
                     or not all(isinstance(model, str) and len(model) <= 200 for model in choices.values())):
                 raise ValueError('invalid_models')
-        values = {'mode': mode, 'channels': channels, 'models': models,
+        try:
+            routing = RoutingModel.model_validate(body.get('routing', saved['routing']))
+        except ValueError as error:
+            raise ValueError('invalid_routing') from error
+        values = {'mode': mode, 'channels': channels, 'models': models, 'routing': routing.model_dump(),
                   'aggregator': aggregator, 'groq_models': groq_models, 'account_id': self.base.account_id}
         candidate = self.runtime(values)
         try:

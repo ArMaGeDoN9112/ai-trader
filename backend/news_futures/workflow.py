@@ -17,7 +17,7 @@ from langsmith import tracing_context
 
 from news_futures.agents.decisions import news_record
 from news_futures.agents.events import match_route
-from news_futures.agents.routing import route_publication, select_contract
+from news_futures.agents.routing import DecisionsSettings, route_publication, select_contract
 from news_futures.agents.schemas import EventEvidence
 from news_futures.agents.analysis import TEAM_DIRECTORY, run_analysis
 from news_futures.common.artifact_paths import market_path
@@ -68,6 +68,7 @@ def analyze_news(
     stop: Event, models: AnalysisModels, storage: RuntimeStorage,
 ) -> NewsState:
     testing_revision = revision if publication['source'] == TEST_SOURCE else None
+    routing = DecisionsSettings.model_validate_json((directory / 'decisions.json').read_bytes())
 
     def remaining() -> float:
         if stop.is_set():
@@ -80,7 +81,7 @@ def analyze_news(
     @contextmanager
     def decisions() -> Iterator[Choose]:
         remaining()
-        with models.decisions() as choose:
+        with models.decisions(transport=routing.transport) as choose:
             def bounded(model: str, questions: dict[str, Any], state: dict[str, Any], keys: dict[str, str], *,
                         timeout: float) -> BatchDecision:
                 result = choose(model, questions, state, keys, timeout=min(timeout, remaining()))
@@ -131,7 +132,7 @@ def analyze_news(
         if route_dir.exists():
             move_artifact(route_dir, directory / f'route-interrupted-{uuid4().hex}')
         position = current_position()
-        routed = route_publication(directory / 'decisions.json', directory / 'publication.json',
+        routed = route_publication(routing, directory / 'publication.json',
                                    directory / 'catalog.json', route_dir,
                                    decisions=decisions, futures_catalog=directory / 'futures-catalog.json',
                                    position_company=contracts.get(position.contract_id) if position else None)

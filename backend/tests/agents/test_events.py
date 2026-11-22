@@ -233,8 +233,8 @@ class EventsTest(unittest.TestCase):
             return httpx.Response(200, json={'id': 'route-test', 'model': 'parallel/decisions-fast-20261106',
                                              'answers': {'company_0': answer('direct')}})
 
-        with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-            trace = route_publication(config, source, catalog, route, decisions=lambda: choices(client, 'test-secret'))
+        trace = route_publication(config, source, catalog, route,
+                                  decisions=lambda: choices(httpx.MockTransport(respond), 'test-secret'))
         self.assertEqual(trace['status'], 'completed')
 
         def cli(*args: str) -> subprocess.CompletedProcess[str]:
