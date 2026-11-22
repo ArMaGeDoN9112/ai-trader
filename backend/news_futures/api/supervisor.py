@@ -12,10 +12,10 @@ from uuid import uuid4
 
 from sqlalchemy.exc import SQLAlchemyError
 
-from news_futures.api.news import read_archive, visible
+from news_futures.api.redaction import visible
 from news_futures.api.settings import Preferences, profile_view
 from news_futures.api.worker import FAILURES
-from news_futures.storage.database import has_table
+from news_futures.storage.database import has_table, read_archive
 from news_futures.storage.operator_state import OperatorState
 from news_futures.dataflows.publications import TEST_SOURCE, utc_now
 from news_futures.trading.terms import CloseIntent

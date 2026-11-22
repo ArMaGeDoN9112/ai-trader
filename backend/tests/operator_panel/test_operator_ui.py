@@ -174,6 +174,15 @@ class OperatorTest(unittest.TestCase):
         self.assertEqual(rows['future']['price'], '123.450000000')
         self.assertNotIn('price', rows['gold'])
 
+    def test_corrupt_market_catalog_is_reported_as_unavailable(self) -> None:
+        folder = self.root / 'futures-catalog'
+        folder.mkdir()
+        for content in ('{', '[]'):
+            with self.subTest(content=content):
+                (folder / 'catalog.json').write_text(content, encoding='utf-8')
+                code, body = self.request('GET', '/api/tickers', **{'X-Operator-Session': self.session})
+                self.assertEqual((code, json.loads(body)), (503, {'result': 'market_unavailable'}))
+
     def test_account_balance_is_available_with_stopped_worker_and_requires_a_local_session(self) -> None:
         self.mock_market()
         path = '/api/account-balance'

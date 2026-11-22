@@ -7,8 +7,9 @@ from typing import Any, cast
 
 from sqlalchemy import Connection, RowMapping
 
-from news_futures.api.news import REVISION, archive_news, event_rows, read_archive, runtime_rows, visible
-from news_futures.storage.database import has_table
+from news_futures.api.news import REVISION, archive_news, event_rows, runtime_rows
+from news_futures.api.redaction import visible
+from news_futures.storage.database import has_table, read_archive
 from news_futures.storage.trades import journal_events
 from news_futures.common.paths import local_path
 

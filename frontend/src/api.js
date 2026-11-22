@@ -16,7 +16,8 @@ function operatorSession() {
 }
 
 export async function request(path, body, signal = AbortSignal.timeout(8000)) {
-  const headers = { 'X-Operator-Session': await operatorSession() };
+  const activeSession = operatorSession();
+  const headers = { 'X-Operator-Session': await activeSession };
   const options = { headers, signal, cache: 'no-store' };
   if (body !== undefined) {
     options.method = 'POST';
@@ -25,6 +26,7 @@ export async function request(path, body, signal = AbortSignal.timeout(8000)) {
     if (path === '/api/settings') options.signal = AbortSignal.timeout(60000);
   }
   const response = await fetch(path, options);
+  if (response.status === 403 && session === activeSession) session = undefined;
   const value = await response.json();
   if (!response.ok) throw new Error(value.result);
   return value;
@@ -61,6 +63,7 @@ export function useResource(path, refresh, interval = 0) {
 export const route = (screen, ...parts) => '#' + [screen, ...parts.filter(Boolean)].map(encodeURIComponent).join('/');
 export const query = (path, params) => path + '?' + new URLSearchParams(params);
 export const emptyNews = { companies: {}, contracts: {}, decisions: [], publications: [], orders: [] };
+export const bindingLabel = binding => !binding ? 'Материал того же события' : binding.kind === 'direct' ? 'Прямая связь' : 'Гипотеза';
 export const companyName = (news, id) => news.companies[id]?.names[0] || id;
 export const contractName = (news, id) => news.contracts[id]?.ticker || id;
 export const contractOptions = (news, company) => Object.entries(news.contracts)
@@ -147,7 +150,7 @@ const labels = {
   entries_paused: 'Новые входы на паузе.', entry_pause_changed: 'Решение сформировано до изменения паузы.',
   start_accepted: 'Команда запуска принята.', stop_accepted: 'Команда остановки принята.',
   restart_accepted: 'Команда перезапуска принята.', ignored: 'Команда уже выполняется или недоступна.',
-  forbidden: 'Сессия истекла. Обновите страницу.', journal_error: 'Не удалось записать журнал команд.',
+  forbidden: 'Доступ отклонён. Проверьте состояние панели.', journal_error: 'Не удалось записать журнал команд.',
   settings_saved: 'Настройки сохранены.', pause_saved: 'Команда паузы сохранена.',
   settings_unavailable: 'Не удалось прочитать настройки. Проверьте локальный профиль.',
   settings_conflict: 'Настройки изменились в другой вкладке. Откройте сохранённую версию.',

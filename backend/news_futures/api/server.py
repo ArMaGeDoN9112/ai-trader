@@ -23,8 +23,9 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from uvicorn import Config, Server
 
 from news_futures.api.news import (
-    artifact, catalog_series, enqueue_test_news, fields, news_view, testing_view, trace_view, visible,
+    artifact, catalog_series, enqueue_test_news, fields, news_view, testing_view, trace_view,
 )
+from news_futures.api.redaction import visible
 from news_futures.api.settings import Preferences
 from news_futures.api.supervisor import Worker
 from news_futures.api.trades import trades_view
@@ -296,27 +297,20 @@ def serve_operator(config: Path, port: int, bind: str, *, frontend: Path | None 
         settings = load_settings(config)
         require_migration(settings.data_dir)
         channels = configured_channels(settings.sources)
+        content = settings.catalog.read_bytes()
+        catalog = dict(load_catalog(content))
+        series = catalog_series(json.loads(content))
+        share_companies = {row.share_id: row.company_id for row in catalog_rows(content) if row.share_id}
         preferences = Preferences(settings, channels, OperatorState(settings.data_dir))
         profile, channels, payload = preferences.prepare()
     except RuntimeErrorInfo as error:
         print(error, file=sys.stderr)
         return 1
     except (OSError, ValueError, TypeError, KeyError, SQLAlchemyError):
-        print('Проверьте общую конфигурацию и список источников. См. docs/runtime.md.', file=sys.stderr)
+        print('Проверьте конфигурацию, каталог и список источников. См. docs/runtime.md.', file=sys.stderr)
         return 1
     worker = Worker(settings.data_dir, profile, [sys.executable, '-m', 'news_futures.api.worker'],
                     payload, preferences)
-    catalog: dict[str, Any] = {}
-    series: dict[str, Any] = {}
-    share_companies: dict[str, str] = {}
-    try:
-        content = settings.catalog.read_bytes()
-        catalog = dict(load_catalog(content))
-        series = catalog_series(json.loads(content))
-        share_companies = {row.share_id: row.company_id for row in catalog_rows(content) if row.share_id}
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-
     operator = Operator(worker, channels, catalog, series, share_companies=share_companies,
                         ca_file=settings.ca_file, frontend=frontend)
     try:

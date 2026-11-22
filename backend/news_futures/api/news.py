@@ -1,16 +1,15 @@
 """Read-only browser projection of publication, event and execution evidence."""
 
-from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
 from typing import Any, Iterator, cast
-from urllib.parse import parse_qsl, urlsplit
 
 from sqlalchemy import Connection
 
-from news_futures.storage.database import connect, has_table, transaction
+from news_futures.api.redaction import visible
+from news_futures.storage.database import has_table, read_archive
 from news_futures.storage.publications import Archive
 from news_futures.storage.trades import journal_events
 from news_futures.common.paths import persistent_path
@@ -20,60 +19,20 @@ from news_futures.dataflows.publications import publication_digest
 
 
 REVISION = re.compile(r'[0-9a-f]{64}')
-PRIVATE = re.compile(r'(token|secret|password|authorization|api.?(?:key|hash)|auth.?key|cookie|session|header|^approval$)',
-                     re.I)
-SOURCE_KEYS = {'url', 'publication_url', 'source_url'}
-CREDENTIAL = re.compile(
-    r'''(?ix)
-    (\b(?:api[-_ ]?(?:key|hash)|auth[-_ ]?key|(?:access[-_ ]|sandbox[-_ ]|session[-_ ])?token|
-    password|session[-_ ]?(?:key|string))["']?\s*[:=]\s*)
-    (?:"[^"\n]*"|'[^'\n]*'|[^\s,;}"']+)
-    '''
-)
-
-@contextmanager
-def read_archive(path: Path) -> Iterator[Connection]:
-    with connect(path) as db, transaction(db):
-        db.exec_driver_sql('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
-        yield db
 
 
 def artifact(path: Path) -> dict[str, Any]:
     try:
         value = json.loads(path.read_bytes())
-    except (FileNotFoundError, ValueError):
+    except FileNotFoundError:
         return {}
-    return value if isinstance(value, dict) else {}
+    if not isinstance(value, dict):
+        raise ValueError('invalid_artifact')
+    return value
 
 
 def fields(record: dict[str, Any], *keys: str) -> dict[str, Any]:
     return {key: record[key] for key in keys if key in record}
-
-
-def visible(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {key: source_url(item) if key in SOURCE_KEYS else visible(item)
-                for key, item in value.items() if not PRIVATE.search(key)}
-    if isinstance(value, list):
-        return [visible(item) for item in value]
-    if isinstance(value, str):
-        value = re.sub(r'(?i)Bearer\s+[^\s"\x27,}]+', 'Bearer [СЃРєСЂС‹С‚Рѕ]', value)
-        value = re.sub(r'(?i)\bsk-(?:or-v1-)?[a-z\d_-]{20,}', '[СЃРєСЂС‹С‚Рѕ]', value)
-        return CREDENTIAL.sub(r'\1[СЃРєСЂС‹С‚Рѕ]', value)
-    return value
-
-
-def source_url(value: object) -> str | None:
-    if not isinstance(value, str):
-        return None
-    try:
-        url = urlsplit(value)
-        if (url.scheme in ('https', 'http') and url.hostname and not url.username and not url.password
-                and not any(PRIVATE.search(key) or key.lower() == 'auth' for key, _ in parse_qsl(url.query, True))):
-            return cast(str, visible(value))
-    except ValueError:
-        pass
-    return None
 
 
 def response(record: dict[str, Any]) -> dict[str, Any]:
@@ -86,8 +45,9 @@ def response(record: dict[str, Any]) -> dict[str, Any]:
         except ValueError:
             pass
         else:
-            if visible(decoded) != decoded:
-                output['raw_output'] = json.dumps(visible(decoded), ensure_ascii=False)
+            redacted = visible(decoded)
+            if redacted != decoded:
+                output['raw_output'] = json.dumps(redacted, ensure_ascii=False)
     return output
 
 
@@ -195,14 +155,13 @@ def summary(key: str, event: dict[str, Any], result: dict[str, Any], contracts: 
             'testing': publication.get('source') == TEST_SOURCE,
             'companies': sorted({link['company_id'] for link in event['links']}), 'contracts': sorted(contracts),
             'title': publication.get('text', '').strip()[:160]
-            or ('РџРѕСЃС‚ СѓРґР°Р»С‘РЅ' if publication.get('change') == 'delete' else 'РџСѓР±Р»РёРєР°С†РёСЏ Р±РµР· С‚РµРєСЃС‚Р°')}
+            or ('Пост удалён' if publication.get('change') == 'delete' else 'Публикация без текста')}
 
 
 def enqueue_test_news(root: Path, body: dict[str, Any]) -> str:
     if set(body) != {'text'}:
         raise ValueError('invalid_test_news')
-    archive = Archive(root / 'publications')
-    with closing(archive.db):
+    with Archive(root / 'publications') as archive:
         archive.initialize_runtime()
         return archive.enqueue_test(body['text']).revision_key()
 

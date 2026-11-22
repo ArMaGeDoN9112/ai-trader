@@ -7,8 +7,7 @@ from typing import Any
 
 from news_futures.agents.routing import DecisionsSettings, RoutingModel
 from news_futures.credentials import load_token
-from news_futures.api.news import read_archive
-from news_futures.storage.database import has_table
+from news_futures.storage.database import has_table, read_archive
 from news_futures.storage.locks import exclusive_operation
 from news_futures.storage.operator_state import OperatorState
 from news_futures.storage.trades import active_cycles

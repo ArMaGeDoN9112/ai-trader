@@ -4,7 +4,8 @@ import { Activity, Boxes, ChartNoAxesCombined, CirclePause, FlaskConical, Gauge,
 import { emptyNews, label, query, request, useResource } from './api';
 import { Badge, Notice } from './ui';
 import { Overview } from './overview';
-import { Decisions, Tickers, Trace } from './news';
+import { Decisions, Tickers } from './news';
+import { Trace } from './trace';
 import { Trades } from './trades';
 import { Settings } from './settings';
 import { Testing } from './testing';

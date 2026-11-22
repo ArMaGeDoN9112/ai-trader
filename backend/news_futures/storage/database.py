@@ -47,6 +47,13 @@ def transaction(db: Connection) -> Iterator[None]:
             db.execution_options(isolation_level='AUTOCOMMIT')
 
 
+@contextmanager
+def read_archive(path: Path) -> Iterator[Connection]:
+    with connect(path) as db, transaction(db):
+        db.exec_driver_sql('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
+        yield db
+
+
 def has_table(db: Connection, table: str) -> bool:
     return db.exec_driver_sql('SELECT to_regclass(%s)', (table,)).scalar_one() is not None
 
