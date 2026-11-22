@@ -1,10 +1,12 @@
 from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 import re
+from statistics import mean
 from typing import Any
 
 from news_futures.agents.schemas import (
     ComparisonObservation, ComparisonWindow, EventEvidence, EventVersion, EventVersionsObservation,
+    ReactionObservation, ReactionWindow,
 )
 from news_futures.schemas.company import MinuteCandle
 
@@ -51,6 +53,29 @@ def event_versions(history: list[dict[str, Any]], event: EventEvidence, company:
                                     versions=[version(row) for row in rows[-3:]],
                                     compared_to=version(prior) if prior else None, added_text=added,
                                     removed_text=removed, excerpts_truncated=truncated or len(rows) > 3)
+
+
+def candle_reaction(candles: list[MinuteCandle], *, uid: str, company: str, key: str,
+                    published_at: datetime, received_at: datetime, end: datetime) -> ReactionObservation:
+    def window(anchor: datetime) -> ReactionWindow:
+        before = [bar for bar in candles if anchor - REACTION_BASELINE <= bar.started_at
+                  and bar.started_at + MINUTE <= anchor]
+        after = [bar for bar in candles if anchor <= bar.started_at and bar.started_at + MINUTE <= end]
+        baseline = before[-1] if before else None
+        latest = after[-1] if after else None
+        return ReactionWindow(
+            anchor_at=anchor, baseline_close_at=baseline.started_at + MINUTE if baseline else None,
+            latest_close_at=latest.started_at + MINUTE if latest else None,
+            price_change_bps=round((latest.close / baseline.close - 1) * 10_000, 2) if baseline and latest else None,
+            baseline_candles=len(before), reaction_candles=len(after),
+            baseline_avg_lots=mean(bar.volume_lots for bar in before) if before else None,
+            reaction_volume_lots=sum(bar.volume_lots for bar in after) if after else None,
+            reaction_avg_lots=mean(bar.volume_lots for bar in after) if after else None,
+        )
+
+    return ReactionObservation(company_id=company, contract_id=uid, as_of=end,
+                               since_publication=window(published_at), since_receipt=window(received_at),
+                               observation_id=key)
 
 
 def compare_candles(series: dict[str, tuple[str, list[MinuteCandle]]], *, company: str, key: str,

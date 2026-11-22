@@ -141,6 +141,10 @@ class EventsTest(unittest.TestCase):
             separate = correct_event(archive, ambiguous['revision'], 'separate', None, 'Найдена другая дата.')
             self.assertEqual(correct_event(archive, ambiguous['revision'], 'separate', None, 'Найдена другая дата.'),
                              separate)
+            self.assertEqual(archive.history(current_only=True, through_decision=ambiguous['decision_id']),
+                             [first, ambiguous])
+            self.assertEqual(event_report(archive, through_decision=corrected['decision_id'])['context'],
+                             [first, corrected])
             report = event_report(archive)
         self.assertNotEqual(separate['event_id'], first['event_id'])
         self.assertEqual(separate['analysis_company_ids'], ['gazp', 'nvtk'])

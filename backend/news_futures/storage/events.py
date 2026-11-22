@@ -51,14 +51,17 @@ class EventArchive:
     def __exit__(self, *args: object) -> None:
         self.db.close()
 
-    def history(self, *, current_only: bool = False) -> list[dict[str, Any]]:
-        current = 'AND d.id IN (SELECT MAX(id) AS id FROM event_decisions GROUP BY revision)' if current_only else ''
+    def history(self, *, current_only: bool = False, through_decision: int | None = None) -> list[dict[str, Any]]:
+        cutoff = 'WHERE id <= %s' if through_decision is not None else ''
+        params = (through_decision,) if through_decision is not None else ()
+        current = 'AND d.id IN (SELECT MAX(id) FROM decisions GROUP BY revision)' if current_only else ''
         rows = self.db.exec_driver_sql(f'''
+            WITH decisions AS NOT MATERIALIZED (SELECT id, revision, details FROM event_decisions {cutoff})
             SELECT d.id, d.revision, d.details, r.publication, r.links
-            FROM event_decisions d JOIN event_revisions r USING (revision)
+            FROM decisions d JOIN event_revisions r USING (revision)
             WHERE ((r.publication::json ->> 'source') IS DISTINCT FROM %s OR d.revision = %s) {current}
             ORDER BY d.id
-        ''', (TEST_SOURCE, self.testing_revision)).mappings()
+        ''', (*params, TEST_SOURCE, self.testing_revision)).mappings()
         return [json.loads(row['details']) | {
             'decision_id': row['id'], 'revision': row['revision'],
             'publication': json.loads(row['publication']), 'links': json.loads(row['links']),

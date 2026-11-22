@@ -4,7 +4,6 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 import json
 from pathlib import Path
-from statistics import mean
 from time import perf_counter
 from typing import Literal, TypedDict
 
@@ -25,11 +24,11 @@ from news_futures.agents.schemas import (
     AgentCall, AgentOutcome, AgentState, AgentTrace, AnalystAnswer, AnalystInput, AnalystTask,
     Assignment, CoordinatorInput, CriticTask, EventEvidence, IdentifiedProposal, MarketObservation, MissingData,
     CalendarObservation, ComparisonObservation, EventVersionsObservation, NewsObservation, ProposalContext,
-    ReactionObservation, ReactionWindow, RevisionFeedback, SkippedStep, ToolError, ToolObservation, ToolRequest,
+    ReactionObservation, RevisionFeedback, SkippedStep, ToolError, ToolObservation, ToolRequest,
     ToolRequested, compare_market, get_company_news, get_event_versions, get_market_context, get_market_reaction,
     get_upcoming_events,
 )
-from news_futures.agents.tool_evidence import MINUTE, REACTION_BASELINE, compare_candles, event_versions
+from news_futures.agents.tool_evidence import REACTION_BASELINE, candle_reaction, compare_candles, event_versions
 from news_futures.brokers.contracts import NoSupportedFutures, ReadCandles, ReadComparison, ReadMarket
 from news_futures.llm_clients.contracts import ChatModel
 from news_futures.storage.contracts import EventStore
@@ -236,25 +235,8 @@ def run_analysis(
         published_at, start, end = market_window()
         candles = read_candles(uid, start, end, min(limits.call_timeout_ms, limit(state)) / 1000)
 
-        def window(anchor: datetime) -> ReactionWindow:
-            before = [bar for bar in candles if anchor - REACTION_BASELINE <= bar.started_at
-                      and bar.started_at + MINUTE <= anchor]
-            after = [bar for bar in candles if anchor <= bar.started_at and bar.started_at + MINUTE <= end]
-            baseline = before[-1] if before else None
-            latest = after[-1] if after else None
-            return ReactionWindow(
-                anchor_at=anchor, baseline_close_at=baseline.started_at + MINUTE if baseline else None,
-                latest_close_at=latest.started_at + MINUTE if latest else None,
-                price_change_bps=round((latest.close / baseline.close - 1) * 10_000, 2) if baseline and latest else None,
-                baseline_candles=len(before), reaction_candles=len(after),
-                baseline_avg_lots=mean(bar.volume_lots for bar in before) if before else None,
-                reaction_volume_lots=sum(bar.volume_lots for bar in after) if after else None,
-                reaction_avg_lots=mean(bar.volume_lots for bar in after) if after else None,
-            )
-
-        return ReactionObservation(company_id=contracts[uid], contract_id=uid, as_of=end,
-                                   since_publication=window(published_at), since_receipt=window(received_at),
-                                   observation_id=key)
+        return candle_reaction(candles, uid=uid, company=contracts[uid], key=key,
+                               published_at=published_at, received_at=received_at, end=end)
 
     def analyst(state: AgentState, record: AgentCall) -> None:
         if state.turns >= limits.max_turns:
@@ -347,6 +329,35 @@ def run_analysis(
             state.messages.append(HumanMessage(encoded(feedback), name='critic'))
             record.handoff_to = 'analyst'
 
+    def read_tool(state: AgentState, parsed: Contract, key: str) -> ToolObservation:
+        if isinstance(parsed, get_company_news):
+            if parsed.company_id != state.company_id:
+                raise RuntimeErrorInfo('unknown_company')
+            return company_news(parsed, key)
+        if isinstance(parsed, get_event_versions):
+            assert state.company_id is not None
+            return event_versions(events.history(through_decision=event.decision_id), event, state.company_id, key)
+        if isinstance(parsed, get_upcoming_events):
+            assert state.company_id is not None
+            calendar = EventCalendar.model_validate_json((directory.parent / 'events-calendar.json').read_bytes())
+            now = utc_now()
+            return CalendarObservation(company_id=state.company_id, observation_id=key,
+                                       checked_on=calendar.checked_on, through=now + timedelta(days=45),
+                                       issuer_covered=any(item.company_id == state.company_id for item in calendar.events),
+                                       events=calendar.upcoming(state.company_id, now))
+        assert isinstance(parsed, (get_market_context, get_market_reaction, compare_market))
+        uid = parsed.contract_id
+        if contracts.get(uid) != state.company_id:
+            raise RuntimeErrorInfo('unknown_contract')
+        if isinstance(parsed, get_market_context):
+            return market_context(state, parsed)
+        if isinstance(parsed, get_market_reaction):
+            return market_reaction(state, uid, key)
+        published_at, start, end = market_window()
+        series = read_comparison(uid, start, end, min(limits.call_timeout_ms, limit(state)) / 1000)
+        return compare_candles(series, company=contracts[uid], key=key, published_at=published_at,
+                                 received_at=received_at, end=end)
+
     def tool_turn(state: AgentState, record: AgentCall) -> None:
         state.reads += 1
         request = state.pending
@@ -367,35 +378,7 @@ def run_analysis(
                 output = state.observations[key]
                 record.status = 'cached'
             else:
-                if isinstance(parsed, get_company_news):
-                    if parsed.company_id != state.company_id:
-                        raise RuntimeErrorInfo('unknown_company')
-                    output = company_news(parsed, key)
-                elif isinstance(parsed, get_event_versions):
-                    assert state.company_id is not None
-                    output = event_versions(events.history(), event, state.company_id, key)
-                elif isinstance(parsed, get_upcoming_events):
-                    assert state.company_id is not None
-                    calendar = EventCalendar.model_validate_json((directory.parent / 'events-calendar.json').read_bytes())
-                    now = utc_now()
-                    output = CalendarObservation(company_id=state.company_id, observation_id=key,
-                                                 checked_on=calendar.checked_on, through=now + timedelta(days=45),
-                                                 issuer_covered=any(item.company_id == state.company_id for item in calendar.events),
-                                                 events=calendar.upcoming(state.company_id, now))
-                else:
-                    assert isinstance(parsed, (get_market_context, get_market_reaction, compare_market))
-                    uid = parsed.contract_id
-                    if contracts.get(uid) != state.company_id:
-                        raise RuntimeErrorInfo('unknown_contract')
-                    if isinstance(parsed, get_market_context):
-                        output = market_context(state, parsed)
-                    elif isinstance(parsed, get_market_reaction):
-                        output = market_reaction(state, uid, key)
-                    else:
-                        published_at, start, end = market_window()
-                        series = read_comparison(uid, start, end, min(limits.call_timeout_ms, limit(state)) / 1000)
-                        output = compare_candles(series, company=contracts[uid], key=key, published_at=published_at,
-                                                 received_at=received_at, end=end)
+                output = read_tool(state, parsed, key)
                 limit(state)
                 state.observations[key] = output
             record.output = output

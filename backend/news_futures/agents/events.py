@@ -186,9 +186,7 @@ def word_prefixes(text: str) -> set[str]:
 
 
 def event_report(events: EventStore, company_id: str | None = None, *, through_decision: int | None = None) -> dict[str, Any]:
-    history = events.history()
-    if through_decision is not None:
-        history = [row for row in history if row['decision_id'] <= through_decision]
+    history = events.history(through_decision=through_decision)
     latest = {row['revision']: row for row in history}
     event_ids = {row['event_id'] for row in latest.values()
                  if company_id is None or company_id in companies([row])
