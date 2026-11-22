@@ -35,6 +35,7 @@ READ_METHODS = {
     ('SandboxService', 'GetSandboxOrders'), ('SandboxService', 'GetSandboxOrderState'),
     ('SandboxService', 'GetSandboxStopOrders'), ('InstrumentsService', 'FutureBy'),
     ('InstrumentsService', 'Futures'), ('InstrumentsService', 'Shares'), ('InstrumentsService', 'GetInstrumentBy'),
+    ('InstrumentsService', 'GetAssetBy'),
     ('MarketDataService', 'GetLastPrices'), ('MarketDataService', 'GetTradingStatus'),
     ('MarketDataService', 'GetTradingStatuses'),
     ('MarketDataService', 'GetOrderBook'), ('MarketDataService', 'GetCandles'),

@@ -5,6 +5,8 @@ import unittest
 
 import httpx
 
+from news_futures.brokers.company_descriptions import refresh_company_descriptions
+from news_futures.brokers.tbank import SANDBOX_REST, restrict_to_reads
 from news_futures.llm_clients.decisions import choices
 from news_futures.agents.routing import route_publication
 from tests.support.routing import answer
@@ -21,6 +23,16 @@ class JevTests(unittest.TestCase):
             for row in report['operations']['catalog']['data']:
                 row['share_id'] = row['company_id']
             catalog.write_text(json.dumps(report), encoding='utf-8')
+            description = 'Производит оборудование для солнечной энергетики.'
+
+            def asset_details(request: httpx.Request) -> httpx.Response:
+                self.assertEqual(str(request.url), f'{SANDBOX_REST}InstrumentsService/GetAssetBy')
+                self.assertEqual(json.loads(request.content), {'id': 'asset-2'})
+                return httpx.Response(200, json={'asset': {'uid': 'asset-2', 'description': f'  {description}\n'}})
+
+            with httpx.Client(transport=httpx.MockTransport(asset_details),
+                              event_hooks={'request': [restrict_to_reads]}) as broker:
+                self.assertEqual(refresh_company_descriptions(broker, catalog, {'T2'}), {'assets': 1, 'described': 1})
             futures = root / 'futures.json'
             futures.write_text(json.dumps({
                 'categories': {'oil': 'Oil', 'finance': 'Finance'},
@@ -41,6 +53,8 @@ class JevTests(unittest.TestCase):
                 else:
                     self.assertEqual([body['state'][key]['tickers'][0] for key in body['questions']],
                                      ['T0', 'T2', 'T3'])
+                    self.assertEqual(body['state']['company_1']['description'], description)
+                    self.assertNotIn('description', body['state']['company_0'])
                     answers = {key: answer('none') for key in body['questions']}
                 return httpx.Response(200, json={'model': body['model'], 'id': 'decision', 'answers': answers})
 
@@ -50,6 +64,8 @@ class JevTests(unittest.TestCase):
             self.assertEqual(len(requests), 2)
             self.assertEqual(trace['candidate_count'], 3)
             self.assertEqual(trace['links'], [])
+            snapshot = json.loads((root / 'run' / 'catalog.json').read_bytes())
+            self.assertEqual(snapshot['asset-2']['description'], description)
             category = json.loads((root / 'run' / 'category.json').read_bytes())
             self.assertEqual(category['selected'], ['oil'])
             self.assertEqual(category['candidates'], ['asset-0', 'asset-2', 'asset-3'])

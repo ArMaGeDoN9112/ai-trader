@@ -18,6 +18,7 @@ from referencing import Registry
 
 from news_futures.credentials import load_token
 from news_futures.common.artifacts import write_json
+from news_futures.dataflows.catalog import CompanyDescription
 
 
 SANDBOX_URL: Final = 'https://sandbox-invest-public-api.tbank.ru/mcp'
@@ -59,6 +60,7 @@ class CompanyShare(Contract):
     company_name: str = Field(min_length=1)
     share_id: str = Field(min_length=1)
     ticker: str = Field(min_length=1)
+    description: CompanyDescription | None = None
 
 
 class Amount(Contract):

@@ -101,7 +101,7 @@ async def read_tbank(session: Session, tools: dict[str, types.Tool], instrument:
     try:
         companies = {row['uid']: row['name'] for row in assets['assets']}
         catalog = [CompanyShare(company_id=row['assetUid'], company_name=companies[row['assetUid']],
-                                share_id=row['positionUid'], ticker=row['ticker']).model_dump()
+                                share_id=row['positionUid'], ticker=row['ticker']).model_dump(exclude_none=True)
                    for row in shares['instruments']]
         if len(companies) != len(assets['assets']) or not catalog:
             raise ValueError('catalog_empty_or_ambiguous')

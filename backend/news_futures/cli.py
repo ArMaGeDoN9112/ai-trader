@@ -22,6 +22,10 @@ def main() -> int:
     futures_command.add_argument('directory', type=Path)
     futures_command.add_argument('--ca-file', type=Path)
     futures_command.add_argument('--config', type=Path, default=FUTURES_CATEGORIES)
+    descriptions_command = commands.add_parser('company-descriptions', help='Обновить описания компаний в каталоге')
+    descriptions_command.add_argument('catalog', type=Path)
+    descriptions_command.add_argument('--ticker', nargs='+', default=[])
+    descriptions_command.add_argument('--ca-file', type=Path)
     run_command = commands.add_parser('run', help='Сохранить новый контрольный запуск')
     run_command.add_argument('directory', nargs='?', type=Path)
     show_command = commands.add_parser('show', help='Прочитать сохранённую трассу')
@@ -181,6 +185,19 @@ def main() -> int:
                 return 1
             summary = save_catalog(args.directory, catalog)
             print(json.dumps(summary | {'report': str((args.directory / 'groups.md').resolve())}))
+            return 0
+        if args.command == 'company-descriptions':
+            import httpx
+            from news_futures.brokers.company_descriptions import refresh_company_descriptions
+            from news_futures.brokers.tbank import sandbox_client
+
+            try:
+                with sandbox_client(args.ca_file, read_only=True) as client:
+                    summary = refresh_company_descriptions(client, args.catalog, set(args.ticker))
+            except (httpx.HTTPError, KeyError, TypeError) as error:
+                print(f'Не удалось загрузить описания из Т-Инвестиций ({type(error).__name__}).', file=sys.stderr)
+                return 1
+            print(json.dumps(summary))
             return 0
         if args.command == 'route':
             try:

@@ -2,7 +2,7 @@
 
 from datetime import datetime
 import json
-from typing import Annotated, Any, TypedDict
+from typing import Annotated, Any, NotRequired, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
@@ -10,6 +10,8 @@ from news_futures.dataflows.publications import utc_now
 
 
 Nonempty = Annotated[str, Field(min_length=1)]
+COMPANY_DESCRIPTION_LIMIT = 400
+CompanyDescription = Annotated[str, Field(min_length=1, max_length=COMPANY_DESCRIPTION_LIMIT)]
 
 
 class CatalogRow(BaseModel):
@@ -18,11 +20,13 @@ class CatalogRow(BaseModel):
     company_name: Nonempty
     ticker: Nonempty
     share_id: Nonempty | None = None
+    description: CompanyDescription | None = None
 
 
 class Company(TypedDict):
     names: list[str]
     tickers: list[str]
+    description: NotRequired[str]
 
 
 def catalog_rows(content: bytes) -> list[CatalogRow]:
@@ -43,17 +47,21 @@ def catalog_contracts(companies: bytes, futures: bytes) -> dict[str, str]:
 
 
 def load_catalog(content: bytes) -> dict[str, Company]:
-    companies: dict[str, dict[str, Any]] = {}
+    companies: dict[str, Company] = {}
     for row in catalog_rows(content):
-        company = companies.setdefault(row.company_id, {'names': set(), 'tickers': set()})
-        company['names'].add(row.company_name)
-        company['tickers'].add(row.ticker)
+        company = companies.setdefault(row.company_id, {'names': [], 'tickers': []})
+        company['names'].append(row.company_name)
+        company['tickers'].append(row.ticker)
+        if row.description is not None:
+            if company.get('description', row.description) != row.description:
+                raise ValueError('conflicting_company_descriptions')
+            company['description'] = row.description
     if not companies:
         raise ValueError('catalog_empty')
-    return {
-        company_id: {'names': sorted(company['names']), 'tickers': sorted(company['tickers'])}
-        for company_id, company in companies.items()
-    }
+    for company in companies.values():
+        company['names'] = sorted(set(company['names']))
+        company['tickers'] = sorted(set(company['tickers']))
+    return companies
 
 
 def listed_futures(catalog: dict[str, Any]) -> dict[str, dict[str, Any]]:
