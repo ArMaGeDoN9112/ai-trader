@@ -4,7 +4,7 @@
 
 Это руководство по устройству, эксплуатации и проверке проекта.
 
-- [Запуск Docker](#запуск) и [Windows](#панель-и-обработчик-в-windows).
+- [Запуск Docker](#запуск).
 - [Настройки](#настройки), [путь публикации и полномочия](#путь-публикации-и-полномочия), [архитектура](#архитектура-бэкенда).
 - [Хранение и резервные копии](#хранение-и-резервные-копии), [обновление и откат](#обновление-структуры-python-пакета), [SQLite](#переход-с-sqlite).
 - [Рыночные наблюдения и replay](#рыночные-наблюдения-и-replay), [команды](#основные-команды), [диагностика и проверка](#диагностика-и-проверка), [результаты перехода](#результаты-перехода-17-ноября-2026).
@@ -29,19 +29,13 @@ docker compose run --rm backend company-descriptions .local/catalog/diagnostics.
 
 Без `--ticker` команда запрашивает каждый уникальный UID актива. Чтобы обновить часть каталога, добавь, например, `--ticker TATN TRNFP ENPH`. Команда делает до двух запросов в секунду, поэтому полный каталог может занять несколько минут. Описания сохраняются в каталоге и передаются модели при маршрутизации следующей новости, до 400 символов на компанию. При ошибке загрузки исходный каталог сохраняется.
 
-Укажи `account_id` из отчёта диагностики в `.local/runtime.json`. Если переходишь с локального запуска Python, сначала останови прежний обработчик. Выполни `docker compose up --build -d`, открой [127.0.0.1:8765](http://127.0.0.1:8765/) и нажми **Запустить**. Контейнер бэкенда запускает API; обработчик остаётся остановленным до команды из панели.
+Укажи `account_id` из отчёта диагностики в `.local/runtime.json`. При переходе с локального запуска Python сначала останови прежний обработчик и панель. Выполни `docker compose up --build --wait` или запусти [run-local.ps1](../run-local.ps1) из PowerShell. Обе команды запускают PostgreSQL, бэкенд и фронтенд в Docker. Открой [127.0.0.1:8765](http://127.0.0.1:8765/) и нажми **Запустить**, чтобы включить обработчик.
 
 Фронтенд обслуживает Nginx и передаёт запросы `/api/` во внутреннюю сеть Compose. Бэкенд видит хостовую папку `.local` как `/app/backend/.local`. Храни там профиль, сертификаты и JSON-артефакты. Используй относительные пути в профиле. Оставь поле `session` незаданным, чтобы Compose хранил сессию Telegram в томе `telegram`. База доступна внутри Compose. При первой инициализации пароль можно задать через `TRADER_POSTGRES_PASSWORD`. Команда `docker compose down` сохраняет тома, а флаг `-v` удаляет базу и сессию.
 
 Для остановки стека используй `docker compose down`, для журналов — `docker compose logs -f backend frontend`. После правок файлов рабочего профиля перезапусти бэкенд командой `docker compose restart backend` и обнови вкладку.
 
-## Панель и обработчик в Windows
-
-Для доступа к OpenRouter через VPN Windows оставь PostgreSQL в Compose и запусти панель и обработчик на хосте. Из корня проекта установи Python-зависимости в `.venv` командой `python -m pip install -r backend/requirements.txt`, затем установи зависимости фронтенда через `npm.cmd --prefix frontend ci`. Для Telegram используется локальная сессия Windows. Команда `telegram-login` из корня проекта ищет Python-пакет через `$env:PYTHONPATH = (Resolve-Path .\backend).Path`.
-
-Запусти `pwsh -NoProfile -File .\run-local.ps1`. Скрипт соберёт фронтенд, остановит контейнеры панели и бэкенда, откроет существующую базу на `127.0.0.1:55432` и поднимет панель на [127.0.0.1:8765](http://127.0.0.1:8765/). Запусти обработчик из панели. Чтобы вернуться к запуску всего стека через Compose, сначала останови локальную панель сочетанием `Ctrl+C` в её терминале и выполни `docker compose up --build -d`.
-
-Панель и обработчик — разные процессы. **Остановить** в панели завершает worker, но оставляет API доступным. Закрытие вкладки не останавливает worker. Смена режима требует остановки обработчика и подтверждения отсутствия позиции и операций. Список источников применяется после перезапуска worker; изменения чат-моделей — к следующей редакции. Для штатной остановки локальной панели используй `Ctrl+C` в терминале `run-local.ps1`.
+Кнопка **Остановить** завершает обработчик, панель остаётся доступна. Смена режима требует остановки обработчика и подтверждения свободного счёта. Список источников применяется после перезапуска обработчика, а настройки моделей вступают в силу со следующей редакции новости.
 
 ## Хранение и резервные копии
 
@@ -51,7 +45,7 @@ docker compose run --rm backend company-descriptions .local/catalog/diagnostics.
 | `.local/credentials.toml` | Секции `telegram`, `openrouter`, `groq`, `sandbox` из [шаблона](../credentials.example.toml) |
 | `data_dir/decisions/<revision>/` | Исходная публикация, замороженные входы, результаты этапов, наблюдения, кандидаты и трассы |
 | PostgreSQL | Публикации и курсоры, очередь, события, торговый журнал, настройки оператора и checkpoints |
-| Том `telegram` / локальная сессия Windows | Авторизация Telegram соответствующего способа запуска |
+| Том `telegram` | Авторизация Telegram |
 | `backend/news_futures/defaults/` | Комплектные JSON для новых запусков; копии входов старых редакций остаются в их артефактах |
 
 PostgreSQL использует отдельные схемы для архивов `publications`, `events`, `operator`, `checkpoints`. Имя схемы вычисляется из persistent path. `.local` на Windows и `/app/backend/.local` в Compose связывает `TRADER_CONTAINER_LOCAL`; изменение `data_dir` или этого отображения открывает другой набор схем.
@@ -84,23 +78,6 @@ docker compose stop frontend backend
 docker compose build backend
 docker compose run --rm backend migrate-checkpoints .local/runtime.json
 docker compose up -d
-~~~
-
-Для Windows после остановки локальной панели используй прежнее окружение запуска: `DATABASE_URL`, пароль базы, `PYTHONPATH` и `TRADER_CONTAINER_LOCAL`. Из корня проекта выполни `.\.venv\Scripts\python.exe -m news_futures migrate-checkpoints .local/runtime.json`, затем запусти `run-local.ps1`.
-
-У локального запуска переменные можно подготовить так; пароль остаётся в окружении процесса и не печатается:
-
-~~~powershell
-$env:PYTHONPATH = (Resolve-Path .\backend).Path
-$env:TRADER_CONTAINER_LOCAL = '/app/backend/.local'
-$env:DATABASE_URL = 'host=127.0.0.1 port=55432 dbname=trader user=trader'
-$env:PGPASSWORD = docker compose exec -T postgres printenv POSTGRES_PASSWORD
-try {
-    .\.venv\Scripts\python.exe -m news_futures migrate-checkpoints .local/runtime.json
-    if ($LASTEXITCODE -ne 0) { throw 'Checkpoint migration failed' }
-} finally {
-    Remove-Item Env:PGPASSWORD
-}
 ~~~
 
 Миграция меняет только пути типов внутри `checkpoint_blobs` и `checkpoint_writes` в одной транзакции. История checkpoints, thread IDs, namespace, версии, parent IDs, порядок writes и бизнес-таблицы сохраняются. Повторная команда не меняет уже перенесённые данные. Неизвестный тип прерывает миграцию с откатом; попытка читать старый тип до миграции явно требует `migrate-checkpoints`. Исторический `migrate-sqlite` сразу переводит типы в новые пути. При откате восстанавливай совместимые код и данные вместе.
@@ -177,7 +154,7 @@ python -m news_futures replay ../.local/runtime/decisions --quotes history.jsonl
 
 ## Основные команды
 
-В Docker используй `docker compose run --rm backend <команда>`, для работающего API — `docker compose exec backend python -m news_futures <команда>`. На Windows из корня проекта используй `.\.venv\Scripts\python.exe -m news_futures <команда>` с окружением, описанным выше. Все аргументы доступны через `--help`.
+Используй `docker compose run --rm backend <команда>` или `docker compose exec backend python -m news_futures <команда>` при работающем API. Все аргументы доступны через `--help`.
 
 | Команды | Назначение |
 | --- | --- |
