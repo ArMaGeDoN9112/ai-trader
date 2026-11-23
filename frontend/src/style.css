@@ -114,6 +114,12 @@ h1 { font-size: clamp(2.15rem, 4vw, 3rem); font-weight: 720; line-height: 1.06; 
 .facts > div { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 9px; padding: 8px 0; border-top: 1px solid var(--border); }
 .facts dt { color: var(--muted); }
 .facts dd { margin: 0; }
+.decision-card { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 16px; margin: 0; }
+.decision-card dt { color: var(--muted); font-size: .85rem; }
+.decision-card dd { margin: 5px 0 0; overflow-wrap: anywhere; }
+.decision-card button { font: inherit; color: inherit; background: transparent; border: 0; padding: 0; text-align: left; cursor: pointer; }
+.decision-card button:hover { text-decoration: underline; }
+.decision-card svg { vertical-align: middle; margin-left: 3px; }
 .position-value { display: inline-flex; gap: 5px; align-items: center; flex-wrap: wrap; }
 .subheading { margin: 13px 0 6px; font-size: .89rem; }
 .badge { display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; border: 1px solid #3b465b; border-radius: 100px; background: #232b39; color: #c0c9da; font-size: .75rem; font-weight: 650; line-height: 1.25; width: max-content; max-width: 100%; overflow-wrap: anywhere; }

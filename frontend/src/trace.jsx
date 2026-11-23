@@ -171,6 +171,48 @@ function traceTitle(step) {
   return (step.id === 'outcome' && step.status !== 'processing' ? 'Итог · ' : '') + (steps[step.kind] || step.kind);
 }
 
+const bindingReasons = {
+  direct: 'прямое упоминание', industry: 'отраслевая связь', commodity: 'связь через сырьё',
+  regulation: 'регуляторное влияние', uncertain: 'связь не подтверждена',
+};
+
+function DecisionCard({ data, news }) {
+  const publication = data.steps.find(step => step.id === 'publication');
+  const event = data.steps.find(step => step.id === 'event');
+  const routing = data.steps.find(step => step.id === 'bindings' || step.id === '0/route');
+  const market = data.steps.findLast(step => step.output?.output?.instrument?.market?.last_price != null);
+  const instrument = market?.output.output.instrument;
+  const outcome = data.steps.find(step => step.id === 'outcome');
+  const change = event?.output?.assessment?.reason;
+  const companies = routing?.output?.links?.map(link => {
+    const name = routing.input?.companies?.[link.company_id]?.names?.[0] || companyName(news, link.company_id);
+    return name + ' — ' + (bindingReasons[link.basis] || bindingLabel(link));
+  });
+  const rows = [
+    ['Что изменилось', change ? event : publication, change || publication?.output?.text?.slice(0, 220) ||
+      (publication?.output?.change === 'delete' ? 'Публикация удалена' : 'Текст отсутствует')],
+    ['Связь с компаниями', routing, companies?.join(' · ') ||
+      (routing?.status === 'completed' ? 'Связи не найдены' : 'Связи не подтверждены')],
+    ['Рынок к моменту решения', market, instrument
+      ? [contractName(news, instrument.contract_id), instrument.market.last_price + ' пт.', time(instrument.market.observed_at)].join(' · ')
+      : 'Снимок рынка в трассе отсутствует'],
+    ['Итог', outcome, outcome ? [label(outcome.status), outcome.output?.reason && label(outcome.output.reason)].filter(Boolean).join(' · ')
+      : 'Итоговый шаг ещё не записан'],
+  ];
+  function openStep(id) {
+    const details = document.querySelector('#trace-steps [data-id="' + CSS.escape(id) + '"] details');
+    details.open = true;
+    details.querySelector('summary').focus();
+    details.scrollIntoView({ block: 'center' });
+  }
+  return <Panel title="Карточка решения">
+    <dl className="decision-card">{rows.map(([heading, step, value]) => <div key={heading}>
+      <dt>{heading}</dt><dd>{step ? <button type="button" onClick={() => openStep(step.id)}
+        aria-label={heading + ': ' + value + '. Открыть шаг трассы'}>{value}<ChevronRight size={15} /></button> : value}</dd>
+    </div>)}</dl>
+  </Panel>;
+}
+
 export function Trace({ revision, from, news, refresh }) {
   const { data, error } = useResource(revision ? query('/api/trace', { revision }) : null, refresh, 2000);
   const eventError = data?.reason === 'event_model_error' && data.steps.find(step => step.id === 'event')?.output?.error;
@@ -189,6 +231,7 @@ export function Trace({ revision, from, news, refresh }) {
       {data?.reason && <Notice error={data.status === 'failed'}>{label(eventError || data.reason)}</Notice>}
       {!data && !error && <Empty>Загрузка трассы…</Empty>}
     </Panel>
+    {data && <DecisionCard data={data} news={news} />}
     {data && <TraceGraph steps={data.steps} names={steps} title={traceTitle}
       renderEvidence={step => <TraceEvidence step={step} news={news} />} />}
     {data && <Panel title="Хронология" icon={Workflow}>

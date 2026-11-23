@@ -684,6 +684,9 @@ class OperatorTest(unittest.TestCase):
             expect(f'location.hash.startsWith("#trace/{revision}") && document.querySelector("#trace-steps")'
                    '?.innerText.includes("Критик")')
             graph_history = 'document.querySelector("#trace-node-history")'
+            expect('document.querySelector(".decision-card")?.innerText.includes("Компания А")')
+            evaluate('document.querySelector(".decision-card button[aria-label^=Итог]").click()')
+            expect('document.activeElement.closest("#trace-steps [data-id=outcome] details[open]") !== null')
             evaluate('document.querySelector("[data-node=instrument]").click()')
             expect(f'{graph_history}.innerText.includes("ABCZ6") && '
                    f'{graph_history}.innerText.includes("typesafe/jev-1.14")')
