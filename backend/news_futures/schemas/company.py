@@ -23,11 +23,14 @@ class OrderBook(Contract):
     observed_at: AwareDatetime
     bid: BookLevel | None
     ask: BookLevel | None
+    server_at: AwareDatetime | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode='after')
-    def ordered_prices(self) -> 'OrderBook':
+    def valid_book(self) -> 'OrderBook':
         if self.bid and self.ask and self.bid.price >= self.ask.price:
             raise ValueError('crossed_order_book')
+        if self.server_at is not None and self.observed_at.replace(microsecond=0) > self.server_at:
+            raise ValueError('order_book_observed_after_server_response')
         return self
 
 
@@ -55,8 +58,9 @@ class MarketObservation(Contract):
 
     @model_validator(mode='after')
     def chronological(self) -> 'MarketObservation':
+        book = self.market.order_book
         if (self.market.observed_at > self.received_at
-                or (self.market.order_book and self.market.order_book.observed_at > self.received_at)):
+                or (book and book.server_at is None and book.observed_at > self.received_at)):
             raise ValueError('quote_observed_after_receipt')
         return self
 

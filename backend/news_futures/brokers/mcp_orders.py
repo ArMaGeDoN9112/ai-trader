@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import datetime
 from decimal import Decimal
 import ssl
 from pathlib import Path
@@ -62,10 +63,10 @@ class TBankMCPReader(TBankReader):
                     await session.initialize()
                     yield session
 
-    def _market_data(self, method: str, **args: Any) -> dict[str, Any]:
+    def _market_data(self, method: str, **args: Any) -> tuple[dict[str, Any], datetime | None]:
         name = MARKET_READS[method]
         instrument = self.instrument()
-        return asyncio.run(self._read_market_tool(name, {'instrumentId': instrument, **args}))
+        return asyncio.run(self._read_market_tool(name, {'instrumentId': instrument, **args})), None
 
     def _market_price(self, value: Any) -> float:
         return float(Decimal(identifier(value['value'])))

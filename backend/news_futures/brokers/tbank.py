@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta
 from decimal import Decimal
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 import ssl
 from time import monotonic
@@ -100,6 +101,13 @@ def rows(payload: dict[str, Any], field: str) -> list[dict[str, Any]]:
     return value
 
 
+def broker_object(response: httpx.Response) -> dict[str, Any]:
+    payload = response.json()
+    if not isinstance(payload, dict):
+        raise ValueError('broker_object_required')
+    return payload
+
+
 class TBankReader:
     source: Literal['sandbox', 'sandbox_mcp'] = 'sandbox'
 
@@ -111,12 +119,18 @@ class TBankReader:
 
     def call(self, method: str, *, service: str = 'SandboxService', account: bool = True,
              **args: Any) -> dict[str, Any]:
+        return broker_object(self._read_response(method, service=service, account=account, **args))
+
+    def _read_response(self, method: str, *, service: str, account: bool, **args: Any) -> httpx.Response:
         if (service, method) not in READ_METHODS:
             raise ValueError('sandbox_read_method_required')
-        return self._request(method, service=service, account=account, **args)
+        return self._response(method, service=service, account=account, **args)
 
     def _request(self, method: str, *, service: str = 'SandboxService', account: bool = True,
                  **args: Any) -> dict[str, Any]:
+        return broker_object(self._response(method, service=service, account=account, **args))
+
+    def _response(self, method: str, *, service: str, account: bool, **args: Any) -> httpx.Response:
         if account:
             args['accountId'] = self.account_id
         options: dict[str, Any] = {}
@@ -124,10 +138,7 @@ class TBankReader:
             options['timeout'] = broker_read_timeout(8)
         response = self.client.post(f'{SANDBOX_REST}{service}/{method}', json=args, **options)
         response.raise_for_status()
-        payload = response.json()
-        if not isinstance(payload, dict):
-            raise ValueError('broker_object_required')
-        return payload
+        return response
 
     def stops(self) -> list[dict[str, Any]]:
         return rows(self.call('GetSandboxStopOrders', status=STOP_STATUS + 'ALL'), 'stopOrders')
@@ -167,17 +178,27 @@ class TBankReader:
             raise ValueError('sandbox_portfolio_mismatch')
         return amount(portfolio['totalAmountPortfolio'], rubles=True)
 
-    def _market_data(self, method: str, **args: Any) -> dict[str, Any]:
-        data = self.call(method, service='MarketDataService', account=False, instrumentId=self.contract_id, **args)
-        if method == 'GetOrderBook' and data['instrumentUid'] != self.contract_id:
+    def _market_data(self, method: str, **args: Any) -> tuple[dict[str, Any], datetime | None]:
+        response = self._read_response(method, service='MarketDataService', account=False,
+                                       instrumentId=self.contract_id, **args)
+        data = broker_object(response)
+        if method != 'GetOrderBook':
+            return data, None
+        if data['instrumentUid'] != self.contract_id:
             raise ValueError('market_contract_mismatch')
-        return data
+        try:
+            server_at = parsedate_to_datetime(response.headers['Date'])
+        except (KeyError, ValueError) as error:
+            raise RuntimeErrorInfo('broker_time_unavailable') from error
+        if server_at.utcoffset() is None:
+            raise RuntimeErrorInfo('broker_time_unavailable')
+        return data, server_at
 
     def _market_price(self, value: Any) -> float:
         return float(amount(value))
 
     def read_order_book(self) -> OrderBook:
-        book = self._market_data('GetOrderBook', depth=1)
+        book, server_at = self._market_data('GetOrderBook', depth=1)
         if book['priceCurrency'] not in ('pt', 'pt.'):
             raise ValueError('market_contract_or_price_unit_mismatch')
 
@@ -188,7 +209,8 @@ class TBankReader:
             best, = levels
             return BookLevel(price=self._market_price(best['price']), quantity_lots=integer(best['quantity']))
 
-        return OrderBook(observed_at=datetime.fromisoformat(book['orderbookTs']), bid=level('bids'), ask=level('asks'))
+        return OrderBook(observed_at=datetime.fromisoformat(book['orderbookTs']), bid=level('bids'), ask=level('asks'),
+                         server_at=server_at)
 
     def read_candles(self, start: datetime, end: datetime) -> list[MinuteCandle]:
         return self._read_candles(start, end)
@@ -211,7 +233,7 @@ class TBankReader:
             data = self.call('GetCandles', service='MarketDataService', account=False, instrumentId=reference, **args)
             units = ('rub', '', 'pt', 'pt.')
         else:
-            data = self._market_data('GetCandles', **args)
+            data, _ = self._market_data('GetCandles', **args)
             units = ('pt', 'pt.')
         candles = rows(data, 'candles')
         if candles and data['priceCurrency'] not in units:

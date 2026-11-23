@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 import json
 from collections.abc import AsyncIterator
 from unittest import TestCase
@@ -11,11 +12,16 @@ from mcp import types
 
 from news_futures.brokers.mcp_orders import TBankMCPReader
 from news_futures.brokers.tbank import TBankReader
+from news_futures.common.errors import RuntimeErrorInfo
+from news_futures.schemas.company import Market, MarketObservation
 
 
 class MarketReadsTest(TestCase):
     def test_reads_best_levels_and_only_completed_minute_candles(self) -> None:
         now = datetime(2026, 11, 17, 10, tzinfo=timezone.utc)
+        server_at = now + timedelta(seconds=1)
+        book_at = server_at + timedelta(milliseconds=755)
+        headers = {'Date': format_datetime(server_at, usegmt=True)}
 
         def request(message: httpx.Request) -> httpx.Response:
             args = json.loads(message.content)
@@ -24,8 +30,8 @@ class MarketReadsTest(TestCase):
             price = {'units': '300', 'nano': 0}
             if message.url.path.endswith('/GetOrderBook'):
                 self.assertEqual(args['depth'], 1)
-                return httpx.Response(200, json={
-                    'instrumentUid': 'future', 'orderbookTs': now.isoformat(), 'priceCurrency': 'pt',
+                return httpx.Response(200, headers=headers, json={
+                    'instrumentUid': 'future', 'orderbookTs': book_at.isoformat(), 'priceCurrency': 'pt',
                     'bids': [{'price': price, 'quantity': '5'}],
                     'asks': [{'price': {'units': '301', 'nano': 0}, 'quantity': '7'}],
                 })
@@ -39,9 +45,21 @@ class MarketReadsTest(TestCase):
             reader = TBankReader(client, 'account', 'future', 'company')
             book = reader.read_order_book()
             assert book.bid is not None and book.ask is not None
-            self.assertEqual((book.bid.quantity_lots, book.ask.price, book.observed_at), (5, 301.0, now))
+            self.assertEqual((book.bid.quantity_lots, book.ask.price, book.observed_at), (5, 301.0, book_at))
+            observation = MarketObservation(
+                contract_id='future', market=Market(observed_at=now, last_price=300, order_book=book),
+                received_at=now, price_unit='points', limit_buy_available=True, limit_sell_available=True,
+            )
+            self.assertEqual(observation.received_at, now)
+            self.assertEqual(book.server_at, server_at)
             candle, = reader.read_candles(now, now + timedelta(minutes=2))
             self.assertEqual((candle.started_at, candle.close, candle.volume_lots), (now, 300.0, 42))
+            book_at = server_at + timedelta(seconds=1)
+            with self.assertRaisesRegex(ValueError, 'order_book_observed_after_server_response'):
+                reader.read_order_book()
+            headers.clear()
+            with self.assertRaisesRegex(RuntimeErrorInfo, 'broker_time_unavailable'):
+                reader.read_order_book()
 
     def test_mcp_book_accepts_current_schema_and_requires_valid_read_only_calls(self) -> None:
         name = 'invest_get_orderbook'
