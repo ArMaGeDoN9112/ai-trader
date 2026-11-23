@@ -17,6 +17,7 @@ from news_futures.schemas.contracts import Aggregator, Contract, RoleSettings, S
 
 
 CHAT_ROLES = ('analyst', 'critic')
+GROQ_ROUTING_MODEL = 'openai/gpt-oss-120b'
 
 
 class RuntimeSettings(Contract):
@@ -76,11 +77,13 @@ def role_models(inputs: dict[str, bytes]) -> dict[str, str]:
 def groq_models(settings: RuntimeSettings) -> dict[str, str]:
     try:
         models = json.loads(settings.groq.read_bytes())
-        if not isinstance(models, dict) or models.keys() != set(CHAT_ROLES):
+        if not isinstance(models, dict) or models.keys() - {'decisions'} != set(CHAT_ROLES):
             raise ValueError('invalid_groq_models')
         for model in models.values():
             RoleSettings.model_validate({'model': model, 'aggregator': 'groq'})
-        return {role: models[role] for role in CHAT_ROLES}
+        models = {'decisions': GROQ_ROUTING_MODEL} | models
+        RoutingModel(model=models['decisions'], transport='chat', aggregator='groq')
+        return models
     except (OSError, ValueError) as error:
         raise RuntimeErrorInfo('Проверьте файл настройки groq.') from error
 
@@ -94,7 +97,9 @@ def cycle_inputs(settings: RuntimeSettings, models: dict[str, str] | None = None
     ):
         try:
             content = getattr(settings, field).read_bytes()
-            validate(content)
+            parsed = validate(content)
+            if isinstance(parsed, DecisionsSettings) and parsed.aggregator != 'openrouter':
+                raise ValueError('invalid_openrouter_routing_config')
         except (OSError, ValueError, KeyError, TypeError) as error:
             raise RuntimeErrorInfo(f'Проверьте файл настройки {field}.') from error
         inputs[field] = content
@@ -104,8 +109,11 @@ def cycle_inputs(settings: RuntimeSettings, models: dict[str, str] | None = None
     except (OSError, ValueError) as error:
         raise RuntimeErrorInfo('Проверьте файл настройки events_calendar.') from error
     inputs['events-calendar'] = calendar
+    if aggregator == 'groq':
+        models = groq_models(settings) if models is None else models
+        routing = RoutingModel(model=models['decisions'], transport='chat', aggregator='groq')
     if routing is not None:
-        decisions = json.loads(inputs['decisions']) | routing.model_dump()
+        decisions = json.loads(inputs['decisions']) | routing.model_dump(exclude={'aggregator'} if routing.aggregator == 'openrouter' else None)
         DecisionsSettings.model_validate(decisions)
         inputs['decisions'] = json.dumps(decisions).encode()
     if models is None and aggregator is None:

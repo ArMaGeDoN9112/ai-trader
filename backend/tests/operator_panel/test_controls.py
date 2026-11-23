@@ -95,7 +95,8 @@ class PreferencesTest(unittest.TestCase):
 
     def test_groq_preferences_preserve_openrouter_models_and_reject_missing_key(self) -> None:
         original = self.preferences.saved()
-        self.state.save_settings({'account_id': self.settings.account_id, 'models': original['models']})
+        self.state.save_settings({'account_id': self.settings.account_id, 'models': original['models'],
+                                  'groq_models': {role: original['groq_models'][role] for role in ('analyst', 'critic')}})
         self.assertEqual(self.preferences.saved(), original)
         with self.assertRaisesRegex(ValueError, 'invalid_aggregator'):
             self.preferences.save(self.form(aggregator='other'), stopped=False)
@@ -114,7 +115,12 @@ class PreferencesTest(unittest.TestCase):
             }), stopped=False)
         self.assertEqual(self.preferences.saved()['aggregator'], 'groq')
         self.assertEqual(self.preferences.active['aggregator'], 'openrouter')
-        self.preferences.save(self.form(aggregator='openrouter'), stopped=False)
+        _, _, payload = self.preferences.prepare()
+        self.assertEqual(json.loads(payload)['settings']['chat_aggregator'], 'groq')
+        self.assertEqual(self.preferences.active['routing'], {'model': 'openai/gpt-oss-120b', 'transport': 'chat'})
+        with patch('news_futures.api.settings.load_token', return_value='test-key') as token:
+            self.preferences.save(self.form(aggregator='openrouter'), stopped=False)
+            token.assert_called_once_with('openrouter', 'api_key')
         self.assertEqual(self.preferences.saved()['models'], original['models'])
         self.assertEqual(self.preferences.saved()['groq_models']['critic'], 'openai/gpt-oss-20b')
 

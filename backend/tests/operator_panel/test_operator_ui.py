@@ -777,17 +777,24 @@ class OperatorTest(unittest.TestCase):
                        'document.querySelector("#chat-aggregator").value === "groq"')
             worker = self.operator.worker
             saved = worker.controls_state.saved()
-            worker._update(json.dumps({'aggregator': 'groq', 'models': saved['models'] | saved['groq_models']}).encode(), '')
+            worker._update(json.dumps({'aggregator': 'groq', 'models': saved['groq_models'],
+                                       'routing': {'model': saved['groq_models']['decisions'], 'transport': 'chat'}}).encode(), '')
             expect('Array.from(document.querySelectorAll(".facts dt")).some(term => '
-                   'term.textContent === "Агрегатор чат-моделей" && term.nextElementSibling.textContent === "Groq")')
+                   'term.textContent === "Провайдер моделей" && term.nextElementSibling.textContent === "Groq")')
+            expect('!document.querySelector("#routing-transport") && '
+                   'document.querySelector("#routing-model").value === "openai/gpt-oss-120b" && '
+                   'document.body.innerText.includes("Groq Chat Completions")')
+            evaluate('((field) => { field.value = "openrouter"; field.dispatchEvent(new Event("change", {bubbles:true})); })'
+                     '(document.querySelector("#chat-aggregator"))')
             expect('document.querySelector("#routing-transport").value === "decisions"')
             evaluate('((field) => { field.value = "chat"; field.dispatchEvent(new Event("change", {bubbles:true})); })'
                      '(document.querySelector("#routing-transport"))')
             evaluate('((field) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set'
                      '.call(field, "test/route:free"); field.dispatchEvent(new Event("input", {bubbles:true})); })'
                      '(document.querySelector("#routing-model"))')
-            evaluate('document.querySelector(".save-bar .primary").click()')
-            until(lambda: worker.controls_state.saved().get('routing') == {'model': 'test/route:free', 'transport': 'chat'})
+            with patch('news_futures.api.settings.load_token', return_value='test-key'):
+                evaluate('document.querySelector(".save-bar .primary").click()')
+                until(lambda: worker.controls_state.saved().get('routing') == {'model': 'test/route:free', 'transport': 'chat'})
             expect('document.querySelector(".save-bar .primary").disabled && '
                    'document.querySelector("#routing-model").value === "test/route:free"')
             evaluate('location.hash = "#testing"')

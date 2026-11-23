@@ -28,7 +28,7 @@ from tests.support.telegram import ControlledTransport
 
 from news_futures.cli import main
 from news_futures.llm_clients.groq import GroqChat
-from news_futures.schemas.contracts import Review
+from news_futures.schemas.contracts import Review, RoleSettings
 from news_futures.storage.database import archive_exists
 from news_futures.storage.locks import exclusive_operation
 from news_futures.storage.events import EventArchive
@@ -266,7 +266,6 @@ class RuntimeAcceptance(RiskFixture):
         endpoint = ScriptedEndpoint(list(answers))
 
         def model(**kwargs: Any) -> Any:
-            from news_futures.schemas.contracts import RoleSettings
             return endpoint.model(RoleSettings(model=kwargs['model']))
 
         with (patch('news_futures.llm_clients.chat.OpenRouterChat', side_effect=model),
@@ -747,12 +746,14 @@ class RuntimeAcceptance(RiskFixture):
         self.assertEqual(observed, [('openrouter', 'test/analyst'), ('openrouter', 'test/analyst'),
                                     ('groq', 'openai/gpt-oss-120b'), ('openrouter', 'test/new-analyst')])
 
-    def test_panel_groq_switch_routes_chat_roles_to_groq_and_keeps_openrouter_decisions(self) -> None:
-        settings = load_settings(self.profile)
+    def test_panel_groq_switch_routes_every_model_request_to_groq(self) -> None:
+        settings = load_settings(self.profile).model_copy(update={'coordinator': RoleSettings(model='test/coordinator')})
         controls = OperatorState(self.root)
         preferences = Preferences(settings, ['markettwits'], controls)
         saved = preferences.saved()
-        form = saved | {'base': saved, 'aggregator': 'groq'}
+        routing_model = 'openai/gpt-oss-20b'
+        form = saved | {'base': saved, 'aggregator': 'groq',
+                        'groq_models': saved['groq_models'] | {'decisions': routing_model}}
         with patch('news_futures.api.settings.load_token', return_value='groq-test-key') as token:
             preferences.save(form, stopped=False)
             token.assert_called_once_with('groq', 'api_key')
@@ -778,6 +779,20 @@ class RuntimeAcceptance(RiskFixture):
                 self.assertTrue(body['response_format']['json_schema']['strict'])
             return endpoint.respond(request)
 
+        def route_reply(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(str(request.url), 'https://api.groq.com/openai/v1/chat/completions')
+            self.assertEqual(request.headers['Authorization'], 'Bearer groq-route-key')
+            body = json.loads(request.content)
+            self.assertEqual(body['model'], routing_model)
+            self.assertNotIn('provider', body)
+            self.assertTrue(body['response_format']['json_schema']['strict'])
+            data = json.loads(body['messages'][1]['content'])
+            legacy = httpx.Request('POST', request.url, json=data | {'model': 'parallel/decisions-fast:free'})
+            answers = self.jev_reply(legacy).json()['answers']
+            return httpx.Response(200, json={'model': routing_model, 'id': 'groq-route', 'choices': [
+                {'finish_reason': 'stop', 'message': {'content': json.dumps(answers)}},
+            ]})
+
         applied: list[dict[str, Any]] = []
         runtime = Runtime(settings, lambda *_: self.broker, None,
                           models=AnalysisModels(chat_model, choices), storage=PostgresRuntimeStorage(settings),
@@ -791,17 +806,25 @@ class RuntimeAcceptance(RiskFixture):
         with (httpx.Client(transport=httpx.MockTransport(respond)) as client,
               patch('news_futures.llm_clients.chat.GroqChat', side_effect=lambda **kw: GroqChat(http_client=client, **kw)),
               patch('news_futures.llm_clients.chat.load_token', return_value='groq-test-key') as token,
+              patch('news_futures.llm_clients.decisions.load_token', return_value='groq-route-key') as routing_token,
+              patch('news_futures.llm_clients.decisions.request_choices',
+                    side_effect=lambda _, *args, **kw: request_choices(httpx.MockTransport(route_reply), *args, **kw)),
               patch('builtins.print')):
             runtime.process()
         self.assertEqual(token.call_count, 8)
         token.assert_called_with('groq', 'api_key')
         self.assertEqual([request['model'] for request in endpoint.requests], ['openai/gpt-oss-120b'] * 8)
-        self.assertEqual([request['model'] for request in self.jev_requests], ['parallel/decisions-fast:free'] * 2)
+        self.assertEqual(routing_token.call_count, 4)
+        routing_token.assert_called_with('groq', 'api_key')
+        self.assertEqual([len(calls) for calls in (self.category_requests, self.jev_requests, self.instrument_requests)],
+                         [2, 2, 2])
         decision = self.report(second)
         self.assertEqual(decision['result']['status'], 'candidate')
         self.assertEqual([call['provider'] for call in decision['agent']['calls'] if call.get('provider')], ['Groq'] * 4)
         self.assertEqual(applied[-1]['aggregator'], 'groq')
-        self.assertEqual(applied[-1]['models']['decisions'], 'parallel/decisions-fast:free')
+        self.assertEqual(applied[-1]['routing'], {'model': routing_model, 'transport': 'chat'})
+        trace = self.root / 'decisions' / second.revision_key() / 'route' / 'trace.json'
+        self.assertEqual(json.loads(trace.read_bytes())['mode'], 'groq_chat')
 
     def test_panel_routing_model_uses_chat_completions_for_each_stage(self) -> None:
         settings = load_settings(self.profile)
@@ -848,7 +871,9 @@ class RuntimeAcceptance(RiskFixture):
         network = httpx.MockTransport(reply)
         with (patch('news_futures.llm_clients.decisions.request_choices', wraps=request_choices), patch('builtins.print')):
             runtime = Runtime(settings, lambda *_: self.broker, None, models=AnalysisModels(
-                endpoint.model, lambda *, transport: choices(network, 'test-key', transport=transport),
+                endpoint.model, lambda *, transport, aggregator: choices(
+                    network, 'test-key', transport=transport, aggregator=aggregator,
+                ),
             ), storage=PostgresRuntimeStorage(settings), read_limit=limit_broker_read,
                               on_controls=lambda **event: applied.append(event), started_at=self.started_at)
             runtime.process()

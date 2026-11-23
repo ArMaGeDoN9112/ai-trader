@@ -15,14 +15,14 @@ def route(args: Namespace) -> int:
         directory = args.directory or Path('.local/news-futures-05') / str(uuid4())
         routing = DecisionsSettings.model_validate_json(args.config.read_bytes())
         trace = route_publication(routing, args.publication, args.catalog, directory,
-                                  decisions=partial(choices, transport=routing.transport))
+                                  decisions=partial(choices, transport=routing.transport, aggregator=routing.aggregator))
         print(json.dumps({
             'status': trace['status'], 'error': trace['error'],
             'trace_file': str((directory / 'trace.json').resolve()),
         }, ensure_ascii=False, indent=2))
         return 0 if trace['status'] == 'completed' else 1
     except Exception as error:
-        print(f'Маршрутизация OpenRouter: {type(error).__name__}. См. docs/runtime.md.', file=sys.stderr)
+        print(f'Маршрутизация: {type(error).__name__}. См. docs/runtime.md.', file=sys.stderr)
         return 1
 
 

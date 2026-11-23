@@ -186,11 +186,15 @@ class Runtime:
             models = saved.get('models')
             aggregator: Aggregator = saved.get('aggregator', settings.chat_aggregator)
             if aggregator == 'groq':
-                models = saved.get('groq_models') or groq_models(settings)
+                models = groq_models(settings) | saved.get('groq_models', {})
             routing = RoutingModel.model_validate(saved['routing']) if 'routing' in saved else None
             inputs = cycle_inputs(settings, models, aggregator=aggregator, routing=routing)
+            coordinator = settings.coordinator
+            if coordinator is not None and coordinator.aggregator != aggregator:
+                coordinator = coordinator.model_copy(update={'aggregator': aggregator, 'model': role_models(inputs)['analyst']})
+            previous = settings.model_copy(update={'chat_aggregator': aggregator, 'coordinator': coordinator})
             directory.mkdir(parents=True, exist_ok=True)
-            replace_json(directory / 'runtime.json', settings.model_dump(mode='json'))
+            replace_json(directory / 'runtime.json', previous.model_dump(mode='json'))
             replace_json(directory / 'publication.json', publication)
             for field, content in inputs.items():
                 (directory / f'{field}.json').write_bytes(content)

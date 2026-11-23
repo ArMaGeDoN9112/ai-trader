@@ -187,6 +187,26 @@ class JevTests(unittest.TestCase):
                     if name != 'unavailable':
                         self.assertEqual(result['cost_usd'], 0.01)
 
+    def test_groq_limits_the_number_of_companies_per_request(self) -> None:
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            publication, catalog, config = self.inputs(root, 21)
+            model = 'openai/gpt-oss-120b'
+            config.write_text(json.dumps({'model': model, 'transport': 'chat', 'aggregator': 'groq'}), encoding='utf-8')
+
+            def respond(request: httpx.Request) -> httpx.Response:
+                body = json.loads(request.content)
+                questions = json.loads(body['messages'][1]['content'])['questions']
+                return httpx.Response(200, json={'model': model, 'id': 'test', 'choices': [
+                    {'finish_reason': 'stop', 'message': {'content': json.dumps({key: answer('none') for key in questions})}},
+                ]})
+
+            network = httpx.MockTransport(respond)
+            trace = route_publication(config, publication, catalog, root / 'run',
+                                      decisions=lambda: choices(network, 'test-key', transport='chat', aggregator='groq'))
+            self.assertEqual(trace['status'], 'completed')
+            self.assertEqual([len(batch['company_ids']) for batch in trace['batches']], [10, 10, 1])
+
     def test_later_batch_failure_keeps_the_audit_but_withholds_all_links(self) -> None:
         with TemporaryDirectory() as temp:
             root = Path(temp)

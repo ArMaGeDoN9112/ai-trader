@@ -39,8 +39,10 @@ class Preferences:
         self.models_at: str | None = None
 
     def initial_active(self, values: dict[str, Any]) -> dict[str, Any]:
-        key = 'groq_models' if values['aggregator'] == 'groq' else 'models'
-        return values | {'models': values[key] | {'decisions': values['routing']['model']}}
+        if values['aggregator'] == 'groq':
+            models = values['groq_models']
+            return values | {'models': models, 'routing': {'model': models['decisions'], 'transport': 'chat'}}
+        return values | {'models': values['models'] | {'decisions': values['routing']['model']}}
 
     def saved(self, values: dict[str, Any] | None = None) -> dict[str, Any]:
         if values is None:
@@ -59,7 +61,7 @@ class Preferences:
                 'models_at': self.models_at, 'profile_at': self.profile_at}
 
     def runtime(self, values: dict[str, Any]) -> RuntimeSettings:
-        return self.base.model_copy(update={'mode': values['mode']})
+        return self.base.model_copy(update={'mode': values['mode'], 'chat_aggregator': values['aggregator']})
 
     def prepare(self) -> tuple[dict[str, Any], list[str], bytes]:
         values = self.saved()
@@ -115,27 +117,30 @@ class Preferences:
             raise ValueError('invalid_aggregator')
         models = body.get('models')
         groq_models = body.get('groq_models', saved['groq_models'])
-        for choices in (models, groq_models):
-            if (not isinstance(choices, dict) or choices.keys() != set(CHAT_ROLES)
+        for choices, roles in ((models, set(CHAT_ROLES)), (groq_models, {*CHAT_ROLES, 'decisions'})):
+            if (not isinstance(choices, dict) or choices.keys() != roles
                     or not all(isinstance(model, str) and len(model) <= 200 for model in choices.values())):
                 raise ValueError('invalid_models')
         try:
             routing = RoutingModel.model_validate(body.get('routing', saved['routing']))
+            if routing.aggregator != 'openrouter':
+                raise ValueError('invalid_routing')
         except ValueError as error:
             raise ValueError('invalid_routing') from error
-        values = {'mode': mode, 'channels': channels, 'models': models, 'routing': routing.model_dump(),
+        values = {'mode': mode, 'channels': channels, 'models': models,
+                  'routing': routing.model_dump(exclude={'aggregator'}),
                   'aggregator': aggregator, 'groq_models': groq_models, 'account_id': self.base.account_id}
         candidate = self.runtime(values)
         try:
-            cycle_inputs(candidate, models, aggregator='openrouter')
+            cycle_inputs(candidate, models, aggregator='openrouter', routing=routing)
             cycle_inputs(candidate, groq_models, aggregator='groq')
         except ValueError as error:
             raise ValueError('invalid_models') from error
-        if aggregator == 'groq' and aggregator != saved['aggregator']:
+        if aggregator != saved['aggregator']:
             try:
-                load_token('groq', 'api_key')
+                load_token(aggregator, 'api_key')
             except CredentialsError as error:
-                raise ValueError('invalid_groq_credentials') from error
+                raise ValueError(f'invalid_{aggregator}_credentials') from error
         mode_changed = mode != saved['mode']
         if mode_changed and not stopped:
             raise ValueError('mode_requires_stop')

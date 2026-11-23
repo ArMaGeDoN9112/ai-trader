@@ -40,7 +40,7 @@ async def run_runtime(
         session = session_path(settings.session or default_session())
     except (OSError, ValueError, TypeError, KeyError) as error:
         raise RuntimeErrorInfo('Проверьте sources и внешний путь к session.') from error
-    load_token('openrouter', 'api_key')
+    load_token(settings.chat_aggregator, 'api_key')
     if on_phase is not None:
         on_phase('directory')
     settings.data_dir.mkdir(parents=True, exist_ok=True)

@@ -16,6 +16,9 @@ export function Settings({ settings, status, online, busy, command, error }) {
     aggregator: saved.aggregator, models: saved.models, groq_models: saved.groq_models, routing: saved.routing };
   const set = (field, value) => setDraft({ ...values, base: draft?.base || saved, [field]: value });
   const setRouting = (field, value) => set('routing', { ...values.routing, [field]: value });
+  const isGroq = values.aggregator === 'groq';
+  const modelField = isGroq ? 'groq_models' : 'models';
+  const setModel = (role, value) => set(modelField, { ...values[modelField], [role]: value.trim() });
   const restart = JSON.stringify(active.channels) !== JSON.stringify(saved.channels);
   const activeModels = roles.map(([id, name]) => [name, <span className="mono">{active.models[id]}</span>]);
   return <form className="stack" onSubmit={async event => {
@@ -44,37 +47,36 @@ export function Settings({ settings, status, online, busy, command, error }) {
         {restart && <Notice>Настройки профиля сохранены. Для применения перезапустите обработчик.</Notice>}
       </Panel>
     </div>
-    <Panel title="Модели ролей" icon={Bot} hint="Настройки моделей применяются со следующей редакции без перезапуска">
+    <Panel title="Провайдер и модели" icon={Bot} hint="Настройки моделей применяются со следующей редакции без перезапуска">
       <div className="settings-grid">
         <div><h3 className="subheading">Применённые модели</h3><Facts rows={[
-          ['Агрегатор чат-моделей', models_at ? aggregators[active.aggregator] : '—'],
+          ['Провайдер моделей', models_at ? aggregators[active.aggregator] : '—'],
           ['Маршрутизация', <span className="mono">{active.routing.model}</span>],
-          ['API маршрутизации', routingTransports[active.routing.transport]],
+          ['API маршрутизации', `${aggregators[active.aggregator]} · ${routingTransports[active.routing.transport]}`],
           ...activeModels, ['Применено', time(models_at)],
         ]} /></div>
         <div className="stack compact">
-          <label className="field">API маршрутизации OpenRouter<select id="routing-transport"
-            value={values.routing.transport} aria-invalid={error === 'invalid_routing'}
-            onChange={event => setRouting('transport', event.target.value)}>
-            {Object.entries(routingTransports).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
-          </select></label>
-          <label className="field">Модель маршрутизации
-            <input id="routing-model" spellCheck={false} value={values.routing.model} required maxLength={200}
-              aria-invalid={error === 'invalid_routing'} onChange={event => setRouting('model', event.target.value.trim())} />
-          </label>
-          {values.routing.transport === 'chat' && <p className="muted">Укажите ID модели с поддержкой JSON Schema.</p>}
-          <label className="field">Агрегатор чат-моделей<select id="chat-aggregator" value={values.aggregator}
-            aria-invalid={['invalid_aggregator', 'invalid_groq_credentials'].includes(error)}
+          <label className="field">Провайдер моделей<select id="chat-aggregator" value={values.aggregator}
+            aria-invalid={['invalid_aggregator', 'invalid_groq_credentials', 'invalid_openrouter_credentials'].includes(error)}
             onChange={event => set('aggregator', event.target.value)}>
             {Object.entries(aggregators).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
           </select></label>
-          {roles.map(([id, name]) => {
-            const field = values.aggregator === 'groq' ? 'groq_models' : 'models';
-            return <label className="field" key={id}>{name}
-              <input spellCheck={false} value={values[field][id]} required aria-invalid={error === 'invalid_models'} onChange={event =>
-                set(field, { ...values[field], [id]: event.target.value.trim() })} />
-            </label>;
-          })}
+          {isGroq ? <p className="muted">API маршрутизации · Groq Chat Completions</p>
+            : <label className="field">API маршрутизации OpenRouter<select id="routing-transport"
+            value={values.routing.transport} aria-invalid={error === 'invalid_routing'}
+            onChange={event => setRouting('transport', event.target.value)}>
+            {Object.entries(routingTransports).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+          </select></label>}
+          <label className="field">Модель маршрутизации
+            <input id="routing-model" spellCheck={false} value={isGroq ? values.groq_models.decisions : values.routing.model}
+              required maxLength={200} aria-invalid={error === (isGroq ? 'invalid_models' : 'invalid_routing')}
+              onChange={event => isGroq ? setModel('decisions', event.target.value) : setRouting('model', event.target.value.trim())} />
+          </label>
+          {(isGroq || values.routing.transport === 'chat') && <p className="muted">Укажите ID модели с поддержкой JSON Schema.</p>}
+          {roles.map(([id, name]) => <label className="field" key={id}>{name}
+            <input spellCheck={false} value={values[modelField][id]} required aria-invalid={error === 'invalid_models'}
+              onChange={event => setModel(id, event.target.value)} />
+          </label>)}
         </div>
       </div>
     </Panel>

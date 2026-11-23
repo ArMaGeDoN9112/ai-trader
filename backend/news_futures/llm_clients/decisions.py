@@ -1,4 +1,4 @@
-"""OpenRouter routing through Decisions or Chat Completions."""
+"""Routing through Decisions or Chat Completions."""
 
 import asyncio
 from collections.abc import Iterator
@@ -12,17 +12,19 @@ from pydantic import TypeAdapter
 
 from news_futures.credentials import load_token
 from news_futures.llm_clients.contracts import BatchDecision, Choice, Choose, DecisionMetadata, DecisionsTransport
+from news_futures.schemas.contracts import Aggregator
 
 
 DECISIONS_URL = 'https://openrouter.ai/api/alpha/decisions'
 CHAT_URL = 'https://openrouter.ai/api/v1/chat/completions'
+GROQ_CHAT_URL = 'https://api.groq.com/openai/v1/chat/completions'
 
 
 def object_schema(properties: dict[str, Any]) -> dict[str, Any]:
     return {'type': 'object', 'properties': properties, 'required': list(properties), 'additionalProperties': False}
 
 
-def chat_body(model: str, questions: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+def chat_body(model: str, questions: dict[str, Any], state: dict[str, Any], aggregator: Aggregator) -> dict[str, Any]:
     number = {'type': 'number'}
     schema = object_schema({key: object_schema({
         'type': {'type': 'string', 'enum': ['choice']},
@@ -32,7 +34,6 @@ def chat_body(model: str, questions: dict[str, Any], state: dict[str, Any]) -> d
     }) for key, question in questions.items()})
     body = {
         'model': model,
-        'provider': {'require_parameters': True, 'allow_fallbacks': False},
         'messages': [
             {'role': 'system', 'content': (
                 'Answer every classification question using only the supplied state as evidence. '
@@ -46,22 +47,26 @@ def chat_body(model: str, questions: dict[str, Any], state: dict[str, Any]) -> d
             'name': 'routing_choices', 'strict': True, 'schema': schema,
         }},
     }
-    if model == 'nvidia/nemotron-3.5-super-vl:free':
-        body['reasoning'] = {'enabled': False}
+    if aggregator == 'openrouter':
+        body['provider'] = {'require_parameters': True, 'allow_fallbacks': False}
+        if model == 'nvidia/nemotron-3.5-super-vl:free':
+            body['reasoning'] = {'enabled': False}
     return body
 
 
 def request_choices(http_transport: httpx.AsyncBaseTransport | None, token: str, model: str, questions: dict[str, Any],
                     state: dict[str, Any], keys: dict[str, str], *, timeout: float,
-                    transport: DecisionsTransport = 'decisions') -> BatchDecision:
+                    transport: DecisionsTransport = 'decisions', aggregator: Aggregator = 'openrouter') -> BatchDecision:
     metadata = None
     chat = transport == 'chat'
+    url = GROQ_CHAT_URL if aggregator == 'groq' else CHAT_URL if chat else DECISIONS_URL
 
     async def send() -> httpx.Response:
         async with asyncio.timeout(timeout), httpx.AsyncClient(transport=http_transport, timeout=timeout) as client:
             return await client.post(
-                CHAT_URL if chat else DECISIONS_URL, headers={'Authorization': f'Bearer {token}'},
-                json=chat_body(model, questions, state) if chat else {'model': model, 'questions': questions, 'state': state},
+                url, headers={'Authorization': f'Bearer {token}'},
+                json=(chat_body(model, questions, state, aggregator) if chat
+                      else {'model': model, 'questions': questions, 'state': state}),
             )
 
     try:
@@ -95,7 +100,7 @@ def request_choices(http_transport: httpx.AsyncBaseTransport | None, token: str,
     except httpx.HTTPStatusError as exc:
         return BatchDecision(error=f'http_{exc.response.status_code}')
     except (TimeoutError, httpx.TimeoutException):
-        return BatchDecision(error='openrouter_timeout')
+        return BatchDecision(error=f'{aggregator}_timeout')
     except httpx.RequestError:
         return BatchDecision(error='service_unavailable')
     except (ValueError, KeyError, TypeError, AttributeError):
@@ -104,6 +109,8 @@ def request_choices(http_transport: httpx.AsyncBaseTransport | None, token: str,
 
 @contextmanager
 def choices(http_transport: httpx.AsyncBaseTransport | None = None, token: str | None = None, *,
-            transport: DecisionsTransport = 'decisions') -> Iterator[Choose]:
-    key = token if token is not None else load_token('openrouter', 'api_key')
-    yield partial(request_choices, http_transport, key, transport=transport)
+            transport: DecisionsTransport = 'decisions', aggregator: Aggregator = 'openrouter') -> Iterator[Choose]:
+    if aggregator == 'groq' and transport != 'chat':
+        raise ValueError('invalid_groq_routing_transport')
+    key = token if token is not None else load_token(aggregator, 'api_key')
+    yield partial(request_choices, http_transport, key, transport=transport, aggregator=aggregator)

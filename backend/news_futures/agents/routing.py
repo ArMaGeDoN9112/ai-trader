@@ -1,4 +1,4 @@
-"""Route a saved publication against the selected catalog via OpenRouter."""
+"""Route a saved publication against the selected catalog."""
 
 from functools import partial
 from hashlib import sha256
@@ -19,6 +19,7 @@ from news_futures.common.errors import CredentialsError
 from news_futures.dataflows.catalog import listed_futures
 from news_futures.dataflows.publications import publication_digest
 from news_futures.dataflows.publications import utc_now
+from news_futures.schemas.contracts import Aggregator, RoleSettings
 
 
 CRITERIA = {
@@ -43,8 +44,16 @@ class Input(BaseModel):
 
 class RoutingModel(Input):
     model_config = ConfigDict(extra='forbid', frozen=True)
-    model: str = Field(max_length=200, pattern=r'^[\w.-]+/[\w.-]+(?::free)?$')
+    model: str = Field(max_length=200, pattern=r'^[\w.-]+(?:/[\w.-]+)?(?::free)?$')
     transport: DecisionsTransport = 'decisions'
+    aggregator: Aggregator = 'openrouter'
+
+    @model_validator(mode='after')
+    def valid_provider(self) -> 'RoutingModel':
+        RoleSettings(model=self.model, aggregator=self.aggregator)
+        if self.aggregator == 'groq' and self.transport != 'chat':
+            raise ValueError('invalid_groq_routing_transport')
+        return self
 
 
 class DecisionsSettings(RoutingModel):
@@ -233,7 +242,10 @@ def route_publication(
 ) -> dict[str, Any]:
     """Keep publication, catalog and settings fixed for the whole routing cycle."""
     settings = DecisionsSettings.model_validate_json(config.read_bytes()) if isinstance(config, Path) else config
-    snapshot = settings.model_dump(mode='json', exclude={'transport'} if settings.transport == 'decisions' else None)
+    excluded = {'aggregator'} if settings.aggregator == 'openrouter' else set()
+    if settings.transport == 'decisions':
+        excluded.add('transport')
+    snapshot = settings.model_dump(mode='json', exclude=excluded)
     settings_version = sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
     original = publication_path.read_bytes()
     publication_record = json.loads(original)
@@ -259,8 +271,9 @@ def route_publication(
                    if candidates is None or key in candidates]
         actual_model = None
         model = state['requested_model']
-        for offset in range(0, len(entries), settings.batch_size):
-            batch = dict(entries[offset:offset + settings.batch_size])
+        batch_size = min(settings.batch_size, 10) if settings.aggregator == 'groq' else settings.batch_size
+        for offset in range(0, len(entries), batch_size):
+            batch = dict(entries[offset:offset + batch_size])
             started = perf_counter()
             record: dict[str, Any] = {'company_ids': list(batch)}
             result = decide(model, state['publication_text'], batch)
@@ -339,7 +352,7 @@ def route_publication(
     trace = {
         'at': utc_now().isoformat(),
         **source, 'links': state['links'], 'batches': state['batches'], 'error': state['error'],
-        'mode': 'openrouter_decisions' if settings.transport == 'decisions' else 'openrouter_chat',
+        'mode': f'{settings.aggregator}_{settings.transport}',
         'status': 'failed' if state['error'] else 'completed',
         'settings_version': settings_version, 'requested_model': settings.model,
         'actual_model': models[0] if len(models) == 1 else None,

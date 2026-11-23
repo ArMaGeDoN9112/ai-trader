@@ -81,7 +81,7 @@ def analyze_news(
     @contextmanager
     def decisions() -> Iterator[Choose]:
         remaining()
-        with models.decisions(transport=routing.transport) as choose:
+        with models.decisions(transport=routing.transport, aggregator=routing.aggregator) as choose:
             def bounded(model: str, questions: dict[str, Any], state: dict[str, Any], keys: dict[str, str], *,
                         timeout: float) -> BatchDecision:
                 result = choose(model, questions, state, keys, timeout=min(timeout, remaining()))

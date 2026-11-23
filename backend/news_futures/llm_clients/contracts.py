@@ -10,7 +10,7 @@ from langchain_core.language_models import BaseChatModel
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, ValidatorFunctionWrapHandler
 from pydantic import field_validator, model_validator
 
-from news_futures.schemas.contracts import RoleSettings
+from news_futures.schemas.contracts import Aggregator, RoleSettings
 
 
 ChatModel = Callable[[RoleSettings], BaseChatModel]
@@ -79,7 +79,7 @@ Decisions = Callable[[], AbstractContextManager[Choose]]
 
 
 class DecisionsFactory(Protocol):
-    def __call__(self, *, transport: DecisionsTransport) -> AbstractContextManager[Choose]: ...
+    def __call__(self, *, transport: DecisionsTransport, aggregator: Aggregator) -> AbstractContextManager[Choose]: ...
 
 
 @dataclass(frozen=True)

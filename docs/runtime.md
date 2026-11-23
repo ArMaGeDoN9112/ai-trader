@@ -113,15 +113,15 @@ python -m news_futures replay ../.local/runtime/decisions --quotes history.jsonl
 ## Настройки
 
 - [Профиль](../config/runtime.example.json): режим, счёт, каталог, `data_dir`, интервалы и лимиты агента. Пути считаются от файла профиля; его правки требуют перезапуска.
-- [Маршрутизация](../backend/news_futures/defaults/decisions-model.json) использует одну модель OpenRouter для категорий, компаний и выбора фьючерса. В панели **Настройки → Модели ролей** укажи API и ID модели. **System One** (`transport: "decisions"`) по умолчанию использует `parallel/decisions-fast:free`. Для **Chat Completions** (`transport: "chat"`) укажи конкретный ID модели с поддержкой строгой JSON Schema, включая варианты `:free`. В режиме Chat Completions вероятности оценивает сама модель. Для CLI те же поля `transport` и `model` задаются в файле `decisions` профиля или в `route --config`.
-- Чат-роли: [OpenRouter](../backend/news_futures/defaults/openrouter-models.json) или [Groq](../backend/news_futures/defaults/groq-models.json); отдельная модель координатора задаётся в `coordinator`. Модели фиксируются на редакцию, изменения применяются к следующей.
+- В панели **Настройки → Провайдер и модели** один выбор сервиса действует для категорий, компаний, выбора фьючерса и всех ролей. Для [OpenRouter](../backend/news_futures/defaults/decisions-model.json) доступны System One и Chat Completions. Groq использует Chat Completions, модель маршрутизации по умолчанию — `openai/gpt-oss-120b`. Для Chat Completions нужна модель с поддержкой строгой JSON Schema. В команде `route --config` провайдер задаётся полем `aggregator` вместе с `transport` и `model`.
+- Модели сохраняются отдельно для [OpenRouter](../backend/news_futures/defaults/openrouter-models.json) и [Groq](../backend/news_futures/defaults/groq-models.json). При маршрутизации на Groq в одном запросе проверяется до 10 компаний, чтобы уменьшить объём запроса. Координатор использует отдельную модель из `coordinator`, если она настроена для выбранного сервиса. В остальных случаях используется модель аналитика. Модели фиксируются на редакцию, изменения применяются к следующей.
 - Остальные справочники: [каналы Telegram](../backend/news_futures/defaults/telegram-sources.json), [категории фьючерсов](../backend/news_futures/defaults/futures-categories.json), [лимиты риска](../backend/news_futures/defaults/risk-policy.json).
 
 | Поле профиля | Значение и смысл по умолчанию |
 | --- | --- |
 | `mode` | `observation`; `sandbox` разрешает только программный контур песочницы |
 | `order_transport` | `rest`; `mcp` требует подтверждённых sandbox bindings |
-| `chat_aggregator` | `openrouter` или `groq` для аналитика и критика |
+| `chat_aggregator` | `openrouter` или `groq` для всей обработки новости |
 | `signal_timeout_seconds` | 60 секунд от получения новости |
 | `futures_refresh_seconds` | 86400 секунд между обновлениями каталога |
 | `broker_refresh_seconds` | 15 секунд между сверками брокера |
