@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 from pydantic import TypeAdapter
 
+from news_futures.llm_clients.quota import OpenRouterQuota
 from news_futures.credentials import load_token
 from news_futures.llm_clients.contracts import BatchDecision, Choice, Choose, DecisionMetadata, DecisionsTransport
 from news_futures.schemas.contracts import Aggregator
@@ -56,7 +57,8 @@ def chat_body(model: str, questions: dict[str, Any], state: dict[str, Any], aggr
 
 def request_choices(http_transport: httpx.AsyncBaseTransport | None, token: str, model: str, questions: dict[str, Any],
                     state: dict[str, Any], keys: dict[str, str], *, timeout: float,
-                    transport: DecisionsTransport = 'decisions', aggregator: Aggregator = 'openrouter') -> BatchDecision:
+                    transport: DecisionsTransport = 'decisions', aggregator: Aggregator = 'openrouter',
+                    quota: OpenRouterQuota | None = None) -> BatchDecision:
     metadata = None
     chat = transport == 'chat'
     url = GROQ_CHAT_URL if aggregator == 'groq' else CHAT_URL if chat else DECISIONS_URL
@@ -70,7 +72,8 @@ def request_choices(http_transport: httpx.AsyncBaseTransport | None, token: str,
             )
 
     try:
-        response = asyncio.run(send())
+        response = (quota.send(model, lambda: asyncio.run(send()))
+                    if quota is not None and aggregator == 'openrouter' else asyncio.run(send()))
         response.raise_for_status()
         payload = response.json()
         if chat and isinstance(usage := payload.get('usage'), dict):
@@ -109,8 +112,9 @@ def request_choices(http_transport: httpx.AsyncBaseTransport | None, token: str,
 
 @contextmanager
 def choices(http_transport: httpx.AsyncBaseTransport | None = None, token: str | None = None, *,
-            transport: DecisionsTransport = 'decisions', aggregator: Aggregator = 'openrouter') -> Iterator[Choose]:
+            transport: DecisionsTransport = 'decisions', aggregator: Aggregator = 'openrouter',
+            quota: OpenRouterQuota | None = None) -> Iterator[Choose]:
     if aggregator == 'groq' and transport != 'chat':
         raise ValueError('invalid_groq_routing_transport')
     key = token if token is not None else load_token(aggregator, 'api_key')
-    yield partial(request_choices, http_transport, key, transport=transport, aggregator=aggregator)
+    yield partial(request_choices, http_transport, key, transport=transport, aggregator=aggregator, quota=quota)

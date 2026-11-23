@@ -41,7 +41,7 @@ class Runtime:
         self, settings: RuntimeSettings, reader: Callable[[str, str | None], BrokerReader],
         broker: Callable[[str, str | None], SandboxBroker] | None, *, models: AnalysisModels, storage: RuntimeStorage,
         read_limit: Callable[[float], AbstractContextManager[None]], run_id: str | None = None,
-        on_controls: Callable[..., None] | None = None, started_at: datetime | None = None,
+        on_controls: Callable[..., None] | None = None, started_at: datetime | None = None, stop: Event | None = None,
     ):
         self.settings = settings
         self.models = models
@@ -54,7 +54,7 @@ class Runtime:
         self.operator = storage.controls
         self.on_controls = on_controls
         self.pause_version: str | None = None
-        self.stop = Event()
+        self.stop = stop if stop is not None else Event()
         self._refresh_lock = Lock()
         self.failed = False
         self.sources_ready = False
@@ -132,22 +132,17 @@ class Runtime:
     def process(self) -> None:
         settings = self.settings
         with self.storage.publications() as archive:
-            for row in archive.pending_revisions():
-                if self.stop.is_set():
-                    break
-                publication = json.loads(row['publication'])
-                if row['result'] is None:
-                    result = {'revision': row['revision'], 'mode': settings.mode, 'status': 'processing',
-                              'publication_id': publication['id'], 'inputs_saved': False}
-                    archive.save_result(result)
-                else:
-                    result = json.loads(row['result'])
+            while not self.stop.is_set() and (row := archive.claim_next(settings.mode)):
+                publication = row['publication']
+                result = row['result']
                 try:
-                    self.process_revision(archive, publication, result)
+                    self.process_revision(archive, publication, result, historical=bool(row['historical']))
                 except Shutdown:
                     break
                 except Exception as error:
                     result.update(status='failed', reason=error_code(error))
+                if self.stop.is_set():
+                    break
                 if publication['source'] != TEST_SOURCE and result['status'] == 'failed':
                     self.failed = True
                 result['latency_ms'] = round((utc_now() - datetime.fromisoformat(
@@ -157,15 +152,12 @@ class Runtime:
                 print(json.dumps(result, ensure_ascii=False), flush=True)
 
     def process_revision(self, archive: RuntimePublications, publication: dict[str, Any],
-                         result: dict[str, Any]) -> None:
+                         result: dict[str, Any], *, historical: bool = False) -> None:
         if 'queue_wait_ms' not in result and 'processing_started_at' not in result:
             result['processing_started_at'] = utc_now().isoformat()
         settings = self.settings
         testing = publication['source'] == TEST_SOURCE
         directory = settings.data_dir / 'decisions' / result['revision']
-        if not testing and datetime.fromisoformat(publication['published_at']) < self.started_at:
-            result.update(status='skipped', stage='source', reason='publication_before_start')
-            return
         frozen = directory / 'runtime.json'
         previous = (RuntimeSettings.model_validate_json(frozen.read_bytes())
                     if result['inputs_saved'] else settings)
@@ -178,9 +170,15 @@ class Runtime:
         now = utc_now()
         result['deadline_at'] = deadline.isoformat()
         result.setdefault('queue_wait_ms', max(0, round((now - received_at).total_seconds() * 1000)))
-        if now >= deadline:
-            result.update(status='skipped', stage='freshness', reason='signal_deadline')
-            return
+        context_only = historical or now >= deadline or (
+            not testing and datetime.fromisoformat(publication['published_at']) < self.started_at
+        )
+        if context_only:
+            with self.storage.events(testing_revision=result['revision'] if testing else None) as events:
+                recorded = events.latest_decision(result['revision'])
+            if recorded is not None:
+                result.update(status='context_only', stage='event', reason=None, decision_id=recorded['decision_id'])
+                return
         if not result['inputs_saved']:
             saved = self.operator.saved() if self.on_controls is not None else {}
             if saved.get('account_id') != settings.account_id:
@@ -206,7 +204,7 @@ class Runtime:
                 pass
             else:
                 (directory / 'futures-catalog.json').write_bytes(futures_catalog)
-            result['inputs_saved'] = True
+            result.update(inputs_saved=True, status='processing')
             archive.save_result(result)
             if self.on_controls is not None:
                 applied_routing = DecisionsSettings.model_validate_json(inputs['decisions'])
@@ -248,13 +246,13 @@ class Runtime:
         state = analyze_news(
             previous, directory, publication, result['revision'], contracts=contracts, read_market=read_market,
             current_position=lambda: self.position, stop=self.stop, models=self.models, storage=self.storage,
-            deadline=deadline, read_candles=read_candles, read_comparison=read_comparison,
+            context_only=context_only, deadline=deadline, read_candles=read_candles, read_comparison=read_comparison,
         )
         result.update(stage=state['stage'], status=state['status'], reason=state.get('reason'))
         if 'decision_id' in state:
             result['decision_id'] = state['decision_id']
         proposal = state.get('proposal')
-        if (not testing and state['status'] == 'candidate'
+        if (not context_only and not testing and state['status'] == 'candidate'
                 and proposal is not None and proposal['action'] == 'enter' and 'observation_id' in state):
             candidate = SignalCandidate(
                 revision=result['revision'], event_decision_id=state['decision_id'], strategy='tool_agent',

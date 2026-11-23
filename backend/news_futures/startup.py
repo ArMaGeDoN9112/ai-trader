@@ -2,12 +2,15 @@
 
 from collections.abc import Awaitable, Callable
 from contextlib import ExitStack
+from functools import partial
 from pathlib import Path
+from threading import Event
 import json
 
 import httpx
 
 from news_futures.credentials import load_token
+from news_futures.llm_clients.quota import QUOTA_PATH, OpenRouterQuota, QuotaTransport
 from news_futures.llm_clients.chat import chat_model
 from news_futures.llm_clients.decisions import choices
 from news_futures.storage.locks import exclusive_operation
@@ -67,8 +70,12 @@ async def run_runtime(
                 return TBankMCPSandbox(client, settings.account_id, contract, company, settings.ca_file)
             return TBankSandbox(client, settings.account_id, contract, company)
 
+        stop = Event()
+        quota = OpenRouterQuota(QUOTA_PATH, stop)
+        openrouter_client = stack.enter_context(httpx.Client(transport=QuotaTransport(quota)))
+        models = AnalysisModels(partial(chat_model, openrouter_client=openrouter_client), partial(choices, quota=quota))
         runtime = Runtime(settings, reader, broker if settings.mode == 'sandbox' else None,
-                          models=AnalysisModels(chat_model, choices), storage=PostgresRuntimeStorage(settings),
+                          stop=stop, models=models, storage=PostgresRuntimeStorage(settings),
                           read_limit=limit_broker_read,
                           run_id=run_id, on_controls=on_controls, started_at=started_at)
 

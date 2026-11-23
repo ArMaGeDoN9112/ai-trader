@@ -119,10 +119,10 @@ class RuntimeAcceptance(RiskFixture):
         self.broker = LiveControlBroker(self)
         self.market = ControlledTransport()
         self.market.source = Source(123, 'markettwits')
-        self.market.messages = [replace(self.market.original, source=self.market.source.id)]
+        self.market.messages = [replace(self.market.original, source=self.market.source.id, text='')]
         self.rbc = ControlledTransport()
         self.rbc.source = Source(456, 'rbc_news')
-        self.rbc.messages = [replace(self.rbc.original, source=self.rbc.source.id)]
+        self.rbc.messages = [replace(self.rbc.original, source=self.rbc.source.id, text='')]
         client = AsyncMock(return_value=SimpleNamespace(pts=1, qts=0, seq=1, date=utc_now()))
         client.get_me.return_value = SimpleNamespace(id=1)
         self.enterContext(patch('news_futures.dataflows.telegram.open_client', return_value=client))
@@ -143,6 +143,9 @@ class RuntimeAcceptance(RiskFixture):
         save_catalog(self.root / 'futures-catalog', self.futures_snapshot)
         self.enterContext(patch('news_futures.startup.TBankReader', return_value=self.broker))
         self.write_broker = self.enterContext(patch('news_futures.startup.TBankSandbox', return_value=self.broker))
+        self.enterContext(patch('news_futures.startup.OpenRouterQuota', return_value=SimpleNamespace(
+            send=lambda model, send: send(),
+        )))
         self.jev_requests: list[dict[str, Any]] = []
         self.category_requests: list[dict[str, Any]] = []
         self.instrument_requests: list[dict[str, Any]] = []
@@ -440,16 +443,18 @@ class RuntimeAcceptance(RiskFixture):
         with self.assertRaisesRegex(Rejected, 'proposal_not_reviewed'):
             read_approval(directory)
 
-    def test_expired_queue_item_stops_before_routing(self) -> None:
+    def test_expired_queue_item_records_event_without_selecting_contract(self) -> None:
         incoming = self.news(self.market, 'SBER опубликовал прогноз.')
         late = incoming.received_at + timedelta(seconds=61)
         with patch('news_futures.runtime.utc_now', return_value=late):
             self.serve()
         result = self.report(incoming)['result']
-        self.assertEqual((result['stage'], result['status'], result['reason']), ('freshness', 'skipped', 'signal_deadline'))
+        self.assertEqual((result['stage'], result['status'], result['reason']), ('event', 'context_only', None))
         self.assertGreaterEqual(result['queue_wait_ms'], 60_000)
         self.assertEqual(datetime.fromisoformat(result['processing_started_at']), late)
-        self.assertEqual(self.category_requests, [])
+        self.assertEqual(len(self.category_requests), 1)
+        self.assertIsInstance(result['decision_id'], int)
+        self.assertEqual(self.instrument_requests, [])
         self.write_broker.assert_not_called()
 
     def test_market_reaction_respects_contract_scope_and_reaches_the_critic(self) -> None:
@@ -686,9 +691,9 @@ class RuntimeAcceptance(RiskFixture):
         self.assertEqual(self.serve(started_at=utc_now()).requests, [])
         self.assertEqual(len(self.jev_requests), 1)
         self.assertEqual(self.broker.calls, [])
-        self.assertEqual(self.report(incoming)['result']['reason'], 'publication_before_start')
+        self.assertEqual(self.report(incoming)['result']['status'], 'context_only')
 
-    def test_restart_skips_saved_news_and_older_edits_and_processes_fresh_news(self) -> None:
+    def test_restart_makes_missed_editions_available_to_the_next_analyst(self) -> None:
         self.sandbox()
         incoming = self.news(self.market, 'SBER raised its forecast.')
         with patch.object(Runtime, 'process', side_effect=Interrupted):
@@ -698,13 +703,16 @@ class RuntimeAcceptance(RiskFixture):
         edited = replace(incoming, edited_at=utc_now(), change='edit', text='SBER updated its forecast.')
         fresh = self.news(self.market, 'SBER raised its dividend.')
         self.market.differences[-1] = Difference(self.market.pts, [incoming, edited, fresh])
-        self.serve(self.delegate(), self.market_call(), self.analyst_answer(self.proposal('enter', fresh)),
+        self.serve(self.delegate(), self.tool_call('get_company_news', {'company_id': 'sber'}), self.market_call(), self.analyst_answer(self.proposal('enter', fresh)),
                    review(), started_at=restarted_at)
-        self.assertEqual(len(self.jev_requests), 1)
-        self.assertEqual(self.jev_requests[0]['state']['publication'], fresh.text)
-        self.assertEqual(self.report(incoming)['result']['reason'], 'publication_before_start')
-        self.assertEqual(self.report(edited)['result']['reason'], 'publication_before_start')
-        self.assertEqual(self.report(fresh)['result']['status'], 'candidate')
+        self.assertEqual([call['state']['publication'] for call in self.jev_requests],
+                         [incoming.text, edited.text, fresh.text])
+        self.assertEqual(self.report(incoming)['result']['status'], 'context_only')
+        self.assertEqual(self.report(edited)['result']['status'], 'context_only')
+        report = self.report(fresh)
+        self.assertEqual(report['result']['status'], 'candidate')
+        history = next(call['output']['news'] for call in report['agent']['calls'] if call['kind'] == 'get_company_news')
+        self.assertEqual({item['revision'] for item in history}, {incoming.revision_key(), edited.revision_key()})
         self.write_broker.assert_not_called()
 
     def test_panel_model_edit_applies_to_the_next_revision_and_keeps_frozen_review(self) -> None:
@@ -933,13 +941,13 @@ class RuntimeAcceptance(RiskFixture):
         self.market.messages[0] = replace(self.market.messages[0], text='SBER initial history.')
         with patch('news_futures.dataflows.telegram.utc_now', return_value=old_time - timedelta(minutes=1)):
             self.serve()
-        self.assertEqual(self.jev_requests, [])
+        self.assertEqual(len(self.jev_requests), 1)
         incoming = replace(self.news(self.market, 'SBER missed publication.'), published_at=old_time)
         self.market.messages.append(incoming)
         self.market.differences[-1] = Difference(self.market.pts, [], too_long=True)
         self.assertEqual(self.serve().requests, [])
-        self.assertEqual(self.report(incoming)['result']['reason'], 'publication_before_start')
-        self.assertEqual(self.jev_requests, [])
+        self.assertEqual(self.report(incoming)['result']['status'], 'context_only')
+        self.assertEqual(len(self.jev_requests), 2)
         self.assertEqual(self.broker.calls, [])
 
     def test_news_published_during_startup_is_processed_from_initial_history(self) -> None:

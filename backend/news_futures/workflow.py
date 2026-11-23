@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+from functools import partial
 import json
 from pathlib import Path
 from threading import Event
@@ -65,7 +66,7 @@ def analyze_news(
     contracts: dict[str, str], read_market: ReadMarket, read_candles: ReadCandles,
     read_comparison: ReadComparison, deadline: datetime,
     current_position: Callable[[], OpenPosition | None],
-    stop: Event, models: AnalysisModels, storage: RuntimeStorage,
+    stop: Event, models: AnalysisModels, storage: RuntimeStorage, context_only: bool = False,
 ) -> NewsState:
     testing_revision = revision if publication['source'] == TEST_SOURCE else None
     routing = DecisionsSettings.model_validate_json((directory / 'decisions.json').read_bytes())
@@ -134,12 +135,13 @@ def analyze_news(
         position = current_position()
         routed = route_publication(routing, directory / 'publication.json',
                                    directory / 'catalog.json', route_dir,
-                                   decisions=decisions, futures_catalog=directory / 'futures-catalog.json',
+                                   decisions=partial(models.decisions, transport=routing.transport, aggregator=routing.aggregator),
+                                   futures_catalog=directory / 'futures-catalog.json',
                                    position_company=contracts.get(position.contract_id) if position else None)
         if routed['status'] != 'completed':
             return {'status': 'failed', 'reason': routed['error'],
                     'stage': 'category' if routed['candidate_count'] is None else 'route'}
-        if routed['candidate_count'] == 0:
+        if routed['candidate_count'] == 0 and not context_only and utc_now() < deadline:
             return {'status': 'skipped', 'reason': 'no_category_candidates', 'stage': 'category'}
         return {'status': 'continue'}
 
@@ -149,6 +151,8 @@ def analyze_news(
         replace_json(directory / 'event.json', event)
         affected = event['analysis_company_ids']
         result: NewsState = {'decision_id': event['decision_id'], 'affected': affected}
+        if context_only or utc_now() >= deadline:
+            return result | {'status': 'context_only', 'stage': 'event'}
         if event['kind'] == 'repeat':
             return result | {'status': 'skipped', 'reason': 'repeat', 'stage': 'event'}
         if not affected:
@@ -226,10 +230,13 @@ def analyze_news(
             started = utc_now().isoformat()
             note({'at': started, 'status': 'processing'})
             try:
-                remaining()
+                if stage != 'route':
+                    remaining()
                 updates = node(state)
+                if stop.is_set():
+                    raise Shutdown
                 completed = utc_now()
-                if completed >= deadline:
+                if stage != 'route' and completed >= deadline:
                     raise SignalExpired
                 if updates.get('proposal') is not None:
                     updates['decided_at'] = completed.isoformat()
@@ -238,6 +245,8 @@ def analyze_news(
             except SignalExpired:
                 updates = {'status': 'skipped', 'reason': 'signal_deadline'}
             except Exception as error:
+                if stop.is_set():
+                    raise Shutdown from error
                 updates = {'status': 'failed', 'reason': error_code(error)}
             updates.setdefault('stage', stage)
             note({'at': utc_now().isoformat(), 'started_at': started,
@@ -260,7 +269,7 @@ def analyze_news(
     graph.add_edge('agent', END)
     with storage.checkpoints() as checkpointer:
         config: RunnableConfig = {
-            'configurable': {'thread_id': f'{revision}:workflow:{TEAM_DIRECTORY}'},
+            'configurable': {'thread_id': f'{revision}:workflow:{TEAM_DIRECTORY}' + (':context' if context_only else '')},
         }
         with tracing_context(enabled=False):
             compiled = graph.compile(checkpointer=checkpointer)
