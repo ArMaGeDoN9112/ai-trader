@@ -23,8 +23,11 @@ from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from uvicorn import Config, Server
 
+from news_futures.storage.database import has_table, read_archive
+from news_futures.llm_clients.quota import request_counts
+from news_futures.storage.publications import Archive, QUEUE_QUERY, queue_paused, queue_rows
 from news_futures.api.news import (
-    artifact, catalog_series, enqueue_test_news, fields, news_view, testing_view, trace_view,
+    artifact, catalog_series, enqueue_test_news, fields, news_view, processing_history, testing_view, trace_view,
 )
 from news_futures.api.redaction import visible
 from news_futures.api.settings import Preferences
@@ -223,6 +226,56 @@ def create_app(operator: Operator, host: str) -> FastAPI:
             raise HTTPException(404)
         return JSONResponse(value)
 
+    def prepare_queue_archive() -> bool:
+        path = worker.directory / 'publications'
+        with read_archive(path) as db:
+            if not has_table(db, 'revisions'):
+                return False
+            ready = has_table(db, 'queue_pause') and has_table(db, 'runtime_queue_order')
+        if not ready:
+            with Archive(path) as archive:
+                archive.initialize_runtime()
+        return True
+
+    @reads.get('/queue/history')
+    def queue_history(before: int | None = None) -> JSONResponse:
+        with read_errors():
+            value = (processing_history(worker.directory, operator.catalog, before) if prepare_queue_archive()
+                     else {'items': [], 'next': None})
+            return JSONResponse(visible(value))
+
+    @reads.get('/queue')
+    def queue(after: int = 0) -> JSONResponse:
+        with read_errors():
+            quota = request_counts()
+            if not prepare_queue_archive():
+                return JSONResponse({'items': [], 'next': None, 'paused': False, 'quota': quota,
+                                     'stats': {'waiting': 0, 'claimed': 0, 'completed': 0, 'context': 0, 'failed': 0}})
+            with read_archive(worker.directory / 'publications') as db:
+                paused = queue_paused(db)
+                rows = queue_rows(db, after)
+                stats = dict(db.exec_driver_sql(f"""
+                    SELECT count(*) FILTER (WHERE (result::json ->> 'status') IS DISTINCT FROM 'processing') AS waiting,
+                           count(*) FILTER (WHERE result::json ->> 'status' = 'processing') AS claimed
+                    FROM ({QUEUE_QUERY}) AS queue
+                """).mappings().one())
+                stats.update(db.exec_driver_sql("""
+                    SELECT count(*) FILTER (WHERE result::json ->> 'status' != 'failed') AS completed,
+                           count(*) FILTER (WHERE result::json ->> 'status' = 'context_only') AS context,
+                           count(*) FILTER (WHERE result::json ->> 'status' = 'failed') AS failed
+                    FROM runtime_decisions JOIN revisions USING (revision)
+                    WHERE runtime_done AND (result::json ->> 'at')::timestamptz >= now() - interval '24 hours'
+                """).mappings().one())
+            items = []
+            for row in rows[:50]:
+                publication = json.loads(row['publication'])
+                result = json.loads(row['result']) if row['result'] else {}
+                items.append(fields(publication, 'source', 'text', 'published_at', 'url') | {
+                    'started_at': result.get('processing_started_at') or result.get('at'),
+                    'revision': row['revision'], 'processing': result.get('status') == 'processing',
+                })
+            return JSONResponse(visible({'paused': paused, 'stats': stats, 'quota': quota, 'items': items, 'next': rows[49]['ordinal'] if len(rows) > 50 else None}))
+
     @reads.get('/testing')
     def testing() -> JSONResponse:
         with read_errors():
@@ -285,6 +338,42 @@ def create_app(operator: Operator, host: str) -> FastAPI:
     @commands.post('/settings')
     async def save_settings(request: Request) -> JSONResponse:
         return await configure_worker('settings', request)
+
+    @commands.post('/queue/pause')
+    async def pause_queue(request: Request) -> JSONResponse:
+        try:
+            body = await read_json(request)
+            if set(body) != {'paused'} or type(body['paused']) is not bool:
+                raise ValueError
+        except (ValueError, TimeoutError) as error:
+            raise HTTPException(400, 'invalid_request') from error
+
+        def save() -> None:
+            with Archive(worker.directory / 'publications') as archive:
+                archive.initialize_runtime()
+                archive.set_queue_paused(body['paused'])
+
+        with read_errors():
+            await run_in_threadpool(save)
+        return command_result(200, 'queue_paused' if body['paused'] else 'queue_resumed')
+
+    @commands.post('/queue/remove')
+    async def remove_from_queue(request: Request) -> JSONResponse:
+        try:
+            body = await read_json(request)
+            if set(body) != {'revision'} or not isinstance(body['revision'], str) or not re.fullmatch('[a-f0-9]{64}', body['revision']):
+                raise ValueError
+        except (ValueError, TimeoutError) as error:
+            raise HTTPException(400, 'invalid_request') from error
+
+        def remove() -> bool:
+            with Archive(worker.directory / 'publications') as archive:
+                archive.initialize_runtime()
+                return archive.remove_pending(body['revision'])
+
+        with read_errors():
+            removed = await run_in_threadpool(remove)
+        return command_result(200, 'queue_removed') if removed else command_result(409, 'queue_changed')
 
     @commands.post('/testing')
     async def submit_test_news(request: Request) -> JSONResponse:

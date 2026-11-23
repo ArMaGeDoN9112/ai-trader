@@ -197,6 +197,45 @@ def testing_view(root: Path) -> dict[str, Any]:
     return {'decisions': decisions}
 
 
+def processing_history(root: Path, catalog: dict[str, Any], before: int | None) -> dict[str, Any]:
+    with read_archive(root / 'publications') as db:
+        rows = db.exec_driver_sql("""
+            SELECT revision, publication, result, d.ordinal
+            FROM runtime_decisions d JOIN revisions USING (revision)
+            WHERE runtime_done AND d.result::json ->> 'status' != 'processing'
+              AND (%s::bigint IS NULL OR (d.result::json ->> 'at', d.ordinal) < (
+                  SELECT result::json ->> 'at', ordinal FROM runtime_decisions WHERE ordinal = %s
+              ))
+            ORDER BY d.result::json ->> 'at' DESC, d.ordinal DESC LIMIT 51
+        """, (before, before)).mappings().all()
+    items: list[dict[str, Any]] = []
+    if not rows:
+        return {'items': items, 'next': None}
+    with read_archive(root / 'events') as db:
+        bindings = {
+            row['revision']: json.loads(row['links'])
+            for row in db.exec_driver_sql('SELECT revision, links FROM event_revisions WHERE revision = ANY(%s)',
+                                         ([row['revision'] for row in rows[:50]],)).mappings()
+        } if has_table(db, 'event_revisions') else {}
+    for row in rows[:50]:
+        publication = json.loads(row['publication'])
+        result = json.loads(row['result'])
+        revision = row['revision']
+        links = bindings.get(revision, [])
+        saved_catalog = (artifact(root / 'decisions' / revision / 'route' / 'catalog.json')
+                         if REVISION.fullmatch(revision) and any(link['company_id'] not in catalog for link in links)
+                         else {})
+        companies = []
+        for link in links:
+            company_id = link['company_id']
+            company = catalog.get(company_id) or saved_catalog.get(company_id)
+            companies.append({'id': company_id, 'name': company['names'][0] if company else company_id,
+                              'kind': link['kind']})
+        items.append(edition(publication) | fields(result, 'at', 'status', 'reason') |
+                     {'revision': revision, 'companies': companies})
+    return {'items': items, 'next': rows[49]['ordinal'] if len(rows) > 50 else None}
+
+
 def company_edition(row: dict[str, Any], event: dict[str, Any], binding: dict[str, Any] | None,
                     assessments: list[dict[str, Any]]) -> dict[str, Any]:
     publication = event['publication']

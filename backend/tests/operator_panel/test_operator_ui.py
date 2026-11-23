@@ -298,6 +298,46 @@ class OperatorTest(unittest.TestCase):
         self.assertEqual(self.overview()['worker'], 'stopped')
         self.assertFalse((self.root / 'operator-commands.jsonl').exists())
 
+    def test_queue_removal_preserves_archive_and_rejects_claimed_news(self) -> None:
+        headers = {'Origin': self.origin, 'X-Operator-Session': self.session}
+        revisions = []
+        for message in ('Первая', 'Вторая'):
+            status, body = self.request('POST', '/api/testing', body={'text': message}, **headers)
+            self.assertEqual(status, 202)
+            revisions.append(json.loads(body)['revision'])
+        status, body = self.request('GET', '/api/queue', **headers)
+        self.assertEqual(status, 200)
+        self.assertEqual([row['revision'] for row in json.loads(body)['items']], revisions)
+        self.assertEqual(json.loads(body)['stats'], {'waiting': 2, 'claimed': 0, 'completed': 0, 'context': 0, 'failed': 0})
+        with Archive(self.root / 'publications') as archive:
+            archive.claim_next('observation')
+        for revision, expected in zip(revisions, (409, 200)):
+            self.assertEqual(self.request('POST', '/api/queue/remove', body={'revision': revision}, **headers)[0],
+                             expected)
+        with Archive(self.root / 'publications') as archive:
+            self.assertEqual(len(archive.report()['revisions']), 2)
+            self.assertEqual([row['revision'] for row in archive.pending_revisions()], revisions[:1])
+
+            archive.save_result({'revision': revisions[0], 'status': 'context_only'})
+        stats = json.loads(self.request('GET', '/api/queue?after=9999', **headers)[1])['stats']
+        self.assertEqual(stats, {'waiting': 0, 'claimed': 0, 'completed': 1, 'context': 1, 'failed': 0})
+
+    def test_queue_pause_blocks_claims_and_preserves_new_arrivals(self) -> None:
+        headers = {'Origin': self.origin, 'X-Operator-Session': self.session}
+        url = '/api/queue/pause'
+        self.assertEqual(self.request('POST', url, body={'paused': True}, Origin=self.origin)[0], 403)
+        self.assertEqual(self.request('POST', url, body={'paused': 'true'}, **headers)[0], 400)
+        self.assertEqual(self.request('POST', url, body={'paused': True}, **headers)[0], 200)
+        self.assertTrue(json.loads(self.request('GET', '/api/queue', **headers)[1])['paused'])
+        with Archive(self.root / 'publications') as archive:
+            item = archive.enqueue_test('На паузе')
+            self.assertIsNone(archive.claim_next('observation'))
+        self.assertEqual(self.request('POST', url, body={'paused': False}, **headers)[0], 200)
+        with Archive(self.root / 'publications') as archive:
+            row = archive.claim_next('observation')
+            assert row is not None
+            self.assertEqual(row['revision'], item.revision_key())
+
     def test_source_status_expires_after_the_next_expected_poll_and_grace(self) -> None:
         worker = self.operator.worker
         checked_at = utc_now()
@@ -435,6 +475,37 @@ class OperatorTest(unittest.TestCase):
              'output': {'approved': False, 'objections': ['Нет подтверждения']}},
         ]})
         return revision, unlinked.revision_key(), agent
+
+    def test_processing_history_lists_saved_company_bindings_and_paginates(self) -> None:
+        path = '/api/queue/history'
+        headers = {'X-Operator-Session': self.session}
+        self.assertEqual(self.request('GET', path)[0], 403)
+        self.assertEqual(json.loads(self.request('GET', path, **headers)[1]), {'items': [], 'next': None})
+        linked, unlinked, _ = self.save_news()
+        with Archive(self.root / 'publications') as archive:
+            archive.enqueue_test('Ожидает обработки')
+            active = archive.enqueue_test('В обработке').revision_key()
+            archive.save_result({'revision': active, 'status': 'processing'})
+            removed = archive.enqueue_test('Удалена из очереди').revision_key()
+            self.assertTrue(archive.remove_pending(removed))
+            with patch('news_futures.storage.publications.utc_now', return_value=utc_now() + timedelta(seconds=1)):
+                for index in range(49):
+                    revision = archive.enqueue_test(f'Тестовый контекст {index}').revision_key()
+                    archive.save_result({'revision': revision, 'status': 'context_only'})
+        status, body = self.request('GET', path, **headers)
+        self.assertEqual(status, 200)
+        page = json.loads(body)
+        self.assertEqual(len(page['items']), 50)
+        self.assertEqual(page['items'][0]['text'], 'Тестовый контекст 48')
+        self.assertEqual((page['items'][-1]['revision'], page['items'][-1]['companies']), (unlinked, []))
+        self.assertIsNotNone(page['next'])
+        older = json.loads(self.request('GET', f"{path}?before={page['next']}", **headers)[1])
+        self.assertEqual([item['revision'] for item in older['items']], [linked])
+        self.assertEqual(older['items'][0]['companies'], [
+            {'id': 'company', 'name': 'Компания А', 'kind': 'direct'},
+            {'id': 'other', 'name': 'Компания Б', 'kind': 'inferred'},
+        ])
+        self.assertIsNone(older['next'])
 
     def test_decisions_include_telegram_posts_before_and_after_processing(self) -> None:
         revision, unlinked, _ = self.save_news()
@@ -821,6 +892,32 @@ class OperatorTest(unittest.TestCase):
             evaluate('document.querySelector("#test-news-list a").click()')
             expect('document.querySelector(".detail-nav a")?.getAttribute("href") === "#testing" && '
                    'document.querySelector(".agent-trace-summary")?.innerText.includes("Тестовая новость")')
+            evaluate('location.hash = "#queue"')
+            pause_button = 'Array.from(document.querySelectorAll(".panel-heading button")).find(b => b.textContent.includes("обработку"))'
+            expect(f'{pause_button}?.disabled === false')
+            evaluate(f'{pause_button}.click()')
+            expect(f'{pause_button}?.textContent.includes("Продолжить") && !{pause_button}.disabled')
+            evaluate(f'{pause_button}.click()')
+            expect(f'{pause_button}?.textContent.includes("Приостановить")')
+            queue_item = 'Array.from(document.querySelectorAll(".queue-list li")).find(item => item.innerText.includes("Тестовая новость из браузера"))'
+            expect(f'{queue_item}?.querySelector("button")?.disabled === false')
+            expect(f'{queue_item}.querySelector("details").open === false')
+            evaluate(f'{queue_item}.querySelector("summary").click()')
+            expect(f'{queue_item}.querySelector(".queue-text").innerText.includes("Тестовая новость из браузера")')
+            evaluate(f'{queue_item}.querySelector("summary").click()')
+            expect(f'{queue_item}.querySelector("details").open === false')
+            evaluate(f'{queue_item}.querySelector("button").click()')
+            expect(f'!({queue_item}) && document.body.innerText.includes("Новость удалена из очереди")')
+            evaluate('document.querySelector(".queue-nav a:last-child").click()')
+            expect('document.querySelector(".queue-nav [aria-current]").getAttribute("href") === "#queue/history"')
+            history_item = 'Array.from(document.querySelectorAll(".queue-list li")).find(item => item.innerText.includes("Компания А"))'
+            expect(f'{history_item}?.innerText.includes("Компания Б · Гипотеза") && '
+                   'document.querySelector(".queue-list").innerText.includes("Нет сохранённой привязки к компании")')
+            expect(f'{history_item}.querySelector("details").open === false && '
+                   f'{history_item}.querySelector(".queue-preview").textContent.length < 170')
+            evaluate(f'{history_item}.querySelector("summary").click()')
+            expect(f'{history_item}.querySelector(".queue-text").innerText.length > 1000 && '
+                   f'{history_item}.querySelector(".queue-text img") === null')
             evaluate('location.hash = "#overview"')
             expect('Array.from(document.querySelectorAll(".hero button")).some(button => '
                    'button.innerText === "Пауза новых входов" && !button.disabled)')

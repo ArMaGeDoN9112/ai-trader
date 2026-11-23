@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Activity, Boxes, ChartNoAxesCombined, CirclePause, FlaskConical, Gauge, GitBranch, Radio, Settings2 } from 'lucide-react';
+import { Activity, Boxes, ChartNoAxesCombined, CirclePause, FlaskConical, Gauge, GitBranch, History, ListOrdered, Radio, Settings2 } from 'lucide-react';
 import { emptyNews, label, query, request, useResource } from './api';
 import { Badge, Notice } from './ui';
 import { Overview } from './overview';
@@ -9,11 +9,13 @@ import { Trace } from './trace';
 import { Trades } from './trades';
 import { Settings } from './settings';
 import { Testing } from './testing';
+import { Queue, QueueHistory } from './queue';
 import './style.css';
 
 const pages = {
   overview: ['Обзор', 'Текущее состояние, контроль рисков и последние решения.', Gauge],
   tickers: ['Тикеры', 'Доступные фьючерсы, последние цены и даты экспирации.', Boxes],
+  queue: ['Очередь', 'Ожидающие публикации и история обработки.', ListOrdered],
   decisions: ['Решения', 'Путь от публикации до вывода агентов и проверки риска.', GitBranch],
   trades: ['Сделки', 'История торговых циклов и подтверждённые данные брокера.', ChartNoAxesCombined],
   testing: ['Тестирование', 'Добавьте новость вручную и откройте трассу её обработки.', FlaskConical],
@@ -50,7 +52,7 @@ function App() {
 
   const overview = useResource('/api/overview', refresh, 1500);
   const controls = useResource(screen === 'overview' || screen === 'settings' ? '/api/controls' : null, refresh, 1500);
-  const news = useResource(['settings', 'testing'].includes(screen) ? null : screen === 'tickers' && selection
+  const news = useResource(['settings', 'testing', 'queue'].includes(screen) ? null : screen === 'tickers' && selection
     ? query('/api/news', { company: selection }) : '/api/news', refresh, screen === 'trades' || screen === 'trace' ? 0 : 2000);
   const status = overview.data || {};
   const online = Boolean(overview.data && !overview.error);
@@ -120,6 +122,14 @@ function App() {
           controls={controls.error ? undefined : controls.data} />}
         {screen === 'tickers' && <Tickers news={data} company={selection} contract={detail} refresh={refresh}
           broker={online ? status.broker : { last_confirmed: status.broker?.last_confirmed }} />}
+        {screen === 'queue' && <div className="stack">
+          <nav className="queue-nav" aria-label="Очередь и история">
+            <a href="#queue" aria-current={selection !== 'history' ? 'page' : undefined}><ListOrdered size={17} />В очереди</a>
+            <a href="#queue/history" aria-current={selection === 'history' ? 'page' : undefined}><History size={17} />История обработки</a>
+          </nav>
+          {selection === 'history' ? <QueueHistory refresh={refresh} />
+            : <Queue worker={status.worker} refresh={refresh} online={online} busy={busy} command={command} />}
+        </div>}
         {screen === 'decisions' && <Decisions news={data} />}
         {screen === 'trace' && <Trace key={selection} revision={selection} from={detail} news={data} refresh={refresh} />}
         {screen === 'trades' && <Trades key={selection} cycle={selection} news={data} refresh={refresh} />}

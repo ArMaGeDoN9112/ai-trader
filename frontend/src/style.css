@@ -262,3 +262,34 @@ td small { display: block; margin-top: 3px; }
   .status-strip { gap: 5px; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; } }
+
+.queue-metrics { grid-template-columns: repeat(auto-fit, minmax(min(100%, 185px), 1fr)); }
+.queue-nav, .history-companies { display: flex; flex-wrap: wrap; gap: 8px; }
+.history-companies { margin-top: 8px; color: var(--muted); font-size: .84rem; }
+.queue-metrics .metric strong { font-size: 1.9rem; font-variant-numeric: tabular-nums; }
+.queue-quotas { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 225px), 1fr)); gap: 12px 28px; }
+.queue-quotas label { display: grid; gap: 5px; color: var(--muted); }
+.queue-quotas label > span, .queue-meta, .queue-footer { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
+.queue-quotas strong { margin-left: auto; color: var(--text); font: .9rem var(--mono); }
+.queue-quotas meter { width: 100%; height: 14px; }
+.queue-quotas meter::-webkit-meter-bar { background: var(--bg); border: none; }
+.queue-quotas meter::-webkit-meter-optimum-value { background: var(--purple); }
+.queue-list { display: grid; gap: 12px; padding: 0; margin: 0; list-style: none; }
+.queue-post { overflow-wrap: anywhere; border: 1px solid var(--border); border-radius: 12px; background: var(--raised); }
+.queue-post.claimed { border-left: 4px solid var(--purple); }
+.queue-post summary { list-style: none; padding: 14px 16px 8px; border-radius: 12px; }
+.queue-post summary::-webkit-details-marker { display: none; }
+.queue-post summary:hover .queue-toggle { text-decoration: underline; }
+.queue-meta time, .queue-footer { color: var(--muted); font-size: .8rem; }
+.queue-meta .badge { margin-left: auto; }
+.queue-preview, .queue-text { display: block; margin-top: 10px; line-height: 1.55; }
+.queue-toggle { display: inline-flex; align-items: center; gap: 5px; color: var(--purple); font-size: .84rem; margin-top: 8px; }
+.queue-post details:not([open]) .when-open, .queue-post details[open] .when-closed, .queue-post details[open] .queue-preview { display: none; }
+.queue-post details[open] .queue-toggle svg { transform: rotate(180deg); }
+.queue-text { white-space: pre-wrap; margin: 0; padding: 0 16px 12px; }
+.queue-footer { margin: 0 16px; border-top: 1px solid var(--border); min-height: 42px; }
+.queue-footer button, .queue-footer a { display: inline-flex; align-items: center; gap: 6px; min-height: 42px; }
+.queue-footer button { margin-left: auto; padding: 0 4px; border: 0; color: var(--muted); background: transparent; font-size: .8rem; }
+.queue-footer button:hover:not(:disabled) { color: var(--red); }
+.queue-footer small { margin-left: auto; }
+.queue-pages { margin-top: 15px; }

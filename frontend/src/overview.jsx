@@ -34,7 +34,7 @@ function SignalArt() {
   </svg>;
 }
 
-function Metric({ title, value, caption, icon: Icon, tone = 'purple' }) {
+export function Metric({ title, value, caption, icon: Icon, tone = 'purple' }) {
   return <div className="metric">
     <div className="metric-top"><span>{title}</span><span className={'tile-icon ' + tone}><Icon size={17} /></span></div>
     <strong>{value}</strong><small>{caption}</small>
