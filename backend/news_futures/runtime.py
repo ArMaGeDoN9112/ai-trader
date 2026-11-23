@@ -158,6 +158,8 @@ class Runtime:
 
     def process_revision(self, archive: RuntimePublications, publication: dict[str, Any],
                          result: dict[str, Any]) -> None:
+        if 'queue_wait_ms' not in result and 'processing_started_at' not in result:
+            result['processing_started_at'] = utc_now().isoformat()
         settings = self.settings
         testing = publication['source'] == TEST_SOURCE
         directory = settings.data_dir / 'decisions' / result['revision']

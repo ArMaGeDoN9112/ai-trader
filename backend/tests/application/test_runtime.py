@@ -448,6 +448,7 @@ class RuntimeAcceptance(RiskFixture):
         result = self.report(incoming)['result']
         self.assertEqual((result['stage'], result['status'], result['reason']), ('freshness', 'skipped', 'signal_deadline'))
         self.assertGreaterEqual(result['queue_wait_ms'], 60_000)
+        self.assertEqual(datetime.fromisoformat(result['processing_started_at']), late)
         self.assertEqual(self.category_requests, [])
         self.write_broker.assert_not_called()
 

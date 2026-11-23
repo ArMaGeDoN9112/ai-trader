@@ -1,0 +1,439 @@
+{
+  "catalog": [
+    {
+      "company_id": "911552ef-a892-4b33-9df1-c0d6c4a2307d",
+      "ticker": "HEAD",
+      "company_name": "Акции обыкновенные МКПАО \"Хэдхантер\""
+    },
+    {
+      "company_id": "40d89385-a03a-4659-bf4e-d3ecba011782",
+      "ticker": "SBER",
+      "company_name": "Акции обыкновенные ПАО Сбербанк"
+    },
+    {
+      "company_id": "bfc8184d-9562-4ea2-87dd-be6e76dc1279",
+      "ticker": "GAZP",
+      "company_name": "Акции обыкновенные ПАО \"Газпром\""
+    },
+    {
+      "company_id": "64a6b345-a926-4517-ad52-d68bbc82ceb9",
+      "ticker": "X5",
+      "company_name": "Акции обыкновенные ПАО \"Корпоративный центр ИКС 5\""
+    },
+    {
+      "company_id": "4b449b8c-7433-479f-9cad-53aa8226a28c",
+      "ticker": "YDEX",
+      "company_name": "Акции обыкновенные МКПАО \"ЯНДЕКС\""
+    },
+    {
+      "company_id": "f898047a-dac8-4717-a40f-7f11211139ef",
+      "ticker": "LKOH",
+      "company_name": "Акции обыкновенные ПАО \"ЛУКОЙЛ\""
+    }
+  ],
+  "cases": [
+    {
+      "id": "sber-policy",
+      "archive_revision": "009769fea48f28d46105b9f3172bd471cabf63abcc9d854308fe2e94a80bf337",
+      "text": "Греф сообщил, что Сбер сохраняет ориентир дивидендов в 50% прибыли по МСФО.",
+      "companies": [
+        "SBER"
+      ],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Политика сохранена, конкретный дивиденд не объявлен."
+    },
+    {
+      "id": "sber-copy",
+      "archive_revision": null,
+      "text": "Со ссылкой на выступление Грефа канал повторил: Сбер сохраняет выплату 50% прибыли.",
+      "companies": [
+        "SBER"
+      ],
+      "novelty": "repeat",
+      "related": "sber-policy",
+      "fact": "Тот же ориентир и тот же источник."
+    },
+    {
+      "id": "head-results",
+      "archive_revision": "437a3dca2dc539239a9233ed1125eb1df37976c02dc66eb2c83eedf7c59498a5",
+      "text": "HeadHunter сообщил выручку 10,9 млрд рублей и чистую прибыль 4,8 млрд за третий квартал.",
+      "companies": [
+        "HEAD"
+      ],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Выручка и прибыль относятся к кварталу."
+    },
+    {
+      "id": "head-correction",
+      "archive_revision": null,
+      "text": "Исправление к сообщению об итогах HeadHunter: чистая прибыль составила 4,6 млрд рублей, а не 4,8 млрд.",
+      "companies": [
+        "HEAD"
+      ],
+      "novelty": "update",
+      "related": "head-results",
+      "fact": "Изменилась прибыль, пересмотр выручки не указан."
+    },
+    {
+      "id": "head-buyback",
+      "archive_revision": "43c9e0003242b2eb6424a6b452f55d4124c1ee78fc687dd24b0546d26f3cd129",
+      "text": "На дне инвестора HeadHunter сообщил о планах погасить выкупленные бумаги. Компания приобрела 2,52 млн акций.",
+      "companies": [
+        "HEAD"
+      ],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Погашение планируется, выкуп уже состоялся."
+    },
+    {
+      "id": "head-copy",
+      "archive_revision": "b9f8549117474a83790f0abe51a9241c204ea2586a24620b9a028fa6f2ef091c",
+      "text": "По сообщению с дня инвестора Хэдхантер намерен погасить выкупленные в рамках buyback акции.",
+      "companies": [
+        "HEAD"
+      ],
+      "novelty": "repeat",
+      "related": "head-buyback",
+      "fact": "Повтор плана, без нового объёма."
+    },
+    {
+      "id": "yandex-placement",
+      "archive_revision": "5cad74c48ebcc4d29d18e029674d6adfcc87c3057a2570270905acfb0b18928a",
+      "text": "Яндекс завершил размещение 11 млн акций по 3463,5 рубля для программы долгосрочной мотивации.",
+      "companies": [
+        "YDEX"
+      ],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Размещение завершено по закрытой подписке."
+    },
+    {
+      "id": "yandex-copy",
+      "archive_revision": null,
+      "text": "Канал пересказал сообщение Яндекса: для мотивационной программы размещены 11 млн акций по 3463,5 рубля.",
+      "companies": [
+        "YDEX"
+      ],
+      "novelty": "repeat",
+      "related": "yandex-placement",
+      "fact": "Количество и цена не поменялись."
+    },
+    {
+      "id": "x5-checks",
+      "archive_revision": "564dd62dfa868319577916b562b776cfb0516267af5f9c5cae9b3585820bad2a",
+      "text": "Пятёрочка сообщила о 3,9 тыс. лабораторных исследований продукции за январь–октябрь.",
+      "companies": [
+        "X5"
+      ],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Это проверки продукции, а не число магазинов."
+    },
+    {
+      "id": "sber-insurance",
+      "archive_revision": "13c2ca71e53769a786a98813c7681aacb6ead47d3023e04f75f884ef4d50adba",
+      "text": "Сберстрахование жизни сообщило о подписке в Сбербанк Онлайн от 125 рублей в месяц.",
+      "companies": [
+        "SBER"
+      ],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Цена минимальная, число подписок не названо."
+    },
+    {
+      "id": "joint",
+      "archive_revision": null,
+      "text": "Сбер и Яндекс сообщили о подписании договора на поставку вычислительных мощностей.",
+      "companies": [
+        "SBER",
+        "YDEX"
+      ],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Участников два, сумма договора не раскрыта."
+    },
+    {
+      "id": "joint-update",
+      "archive_revision": null,
+      "text": "В дополнение к сообщению о договоре Сбер и Яндекс раскрыли срок поставки вычислительных мощностей: три года.",
+      "companies": [
+        "SBER",
+        "YDEX"
+      ],
+      "novelty": "update",
+      "related": "joint",
+      "fact": "Новое сведение — срок, сумма неизвестна."
+    },
+    {
+      "id": "rumour",
+      "archive_revision": null,
+      "text": "Канал со ссылкой на неназванный источник пишет, что Газпром обсуждает продажу склада.",
+      "companies": [
+        "GAZP"
+      ],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Обсуждение по анонимному сообщению, сделка не подтверждена."
+    },
+    {
+      "id": "denial",
+      "archive_revision": null,
+      "text": "Газпром опроверг сообщение о переговорах по продаже склада.",
+      "companies": [
+        "GAZP"
+      ],
+      "novelty": "update",
+      "related": "rumour",
+      "fact": "Опровергнуты переговоры из предыдущего сообщения."
+    },
+    {
+      "id": "dividend",
+      "archive_revision": null,
+      "text": "Совет директоров ЛУКОЙЛа рекомендовал выплатить 100 рублей на акцию.",
+      "companies": [
+        "LKOH"
+      ],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Рекомендация, акционеры ещё не голосовали."
+    },
+    {
+      "id": "vote",
+      "archive_revision": null,
+      "text": "Акционеры ЛУКОЙЛа утвердили ранее рекомендованную выплату 100 рублей на акцию.",
+      "companies": [
+        "LKOH"
+      ],
+      "novelty": "update",
+      "related": "dividend",
+      "fact": "Новое обстоятельство — утверждение выплаты."
+    },
+    {
+      "id": "headline",
+      "archive_revision": null,
+      "text": "Крупная российская компания готовит важное объявление. Подробности позже.",
+      "companies": [],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Эмитент и содержание не названы."
+    },
+    {
+      "id": "spacex",
+      "archive_revision": "005cc2019dd0139ea2a1c40b6659bc9068e9a865b964cc1c5ce4c244f19de943",
+      "text": "SpaceX обсуждает приобретение земли рядом со стартовым комплексом в Техасе.",
+      "companies": [],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Покупка не завершена."
+    },
+    {
+      "id": "tesla",
+      "archive_revision": "03bbc3be1916d8375903b2d372acc58215d9b7573784b55481f0ecb8ae448b07",
+      "text": "О возможном слиянии SpaceX и Tesla могут объявить в декабре.",
+      "companies": [],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Слух касается двух зарубежных компаний."
+    },
+    {
+      "id": "bnb",
+      "archive_revision": "13550d6922d8ee5501f8008724e4c33ba7a6a197a1c7ec79983f388e725b8066",
+      "text": "Binance заявила о покрытии активов, затронутых инцидентом.",
+      "companies": [],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Это заявление самой биржи."
+    },
+    {
+      "id": "nvidia",
+      "archive_revision": "14b2dfc75e1f264db6ae6c1b1865ad5504a3eb824ef349b9d1bd422a08283613",
+      "text": "Акции Nvidia прибавили 2%.",
+      "companies": [],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Причина движения не указана."
+    },
+    {
+      "id": "cisco",
+      "archive_revision": "6d1c38f41fdfedc97a292301183b5d802500449b862a59f36e2d4ed5098c18ee",
+      "text": "Cisco сообщила скорректированную прибыль на акцию 1,40 доллара при ожиданиях 1,32.",
+      "companies": [],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Сравнение результата с оценкой."
+    },
+    {
+      "id": "spce",
+      "archive_revision": "df59776becbdb0cd708b1a88635ffcf0e0ae98b4f96c7adc6e2d2713024e7eb7",
+      "text": "Virgin Galactic сообщила квартальную выручку 427 тыс. долларов при прогнозе 333 тыс.",
+      "companies": [],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Речь о выручке, единицы — тысячи."
+    },
+    {
+      "id": "ppi",
+      "archive_revision": "f614caa228c0383eb9664ea9ea75e556d8b775ea700a7517241f7de268dda1c2",
+      "text": "Промышленная инфляция США за октябрь составила 0,3% к предыдущему месяцу.",
+      "companies": [],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Месячное изменение, без привязки к эмитенту."
+    },
+    {
+      "id": "msft",
+      "archive_revision": "3eb10e8ae7076b0d1ad06777e215015591e02992399f565b1f73e2519ade1157",
+      "text": "Microsoft не назвала срок восстановления работы сервиса.",
+      "companies": [],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Дата восстановления неизвестна."
+    },
+    {
+      "id": "moscow",
+      "archive_revision": "04879f05a132831bcaabb21d548fd4153b54721803aa1eb5c17626a0b422d747",
+      "text": "Мэрия пригласила столичные компании стать партнёрами зимнего проекта.",
+      "companies": [],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Конкретный партнёр не назван."
+    },
+    {
+      "id": "oil",
+      "archive_revision": "2b2b60c736ce6fedadbb165dff9b49db73791487db149235b6216795636fcdc9",
+      "text": "Хуситы заявили об ударе по нефтепроводу в Саудовской Аравии.",
+      "companies": [],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Заявление не устанавливает объём потерянных поставок или эффект для ЛУКОЙЛа."
+    },
+    {
+      "id": "fx",
+      "archive_revision": "ff325eec8b79eb757295578905810f355da520836b1cb3acc5ba859a81f19f5e",
+      "text": "Банк России установил официальные курсы валют на выходные.",
+      "companies": [],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "В заголовке нет ни значений, ни названных эмитентов."
+    },
+    {
+      "id": "ipo",
+      "archive_revision": "f2ac7ca8771cf4aa604edf2d92e7c7fb678f7749503c62957b39ed51bfc5fe0d",
+      "text": "По сообщению Bloomberg, книга заявок на IPO Anthropic переподписана в шесть раз.",
+      "companies": [],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Это спрос на размещение, а не рост цены."
+    },
+    {
+      "id": "bmw",
+      "archive_revision": "de1468b21a28e90adf24ecde336c7400475eb8dd80b01ed23fa876462bd85e9c",
+      "text": "Американское подразделение BMW отзывает автомобили из-за риска возгорания на стоянке.",
+      "companies": [],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Отзыв касается зарубежного производителя."
+    },
+    {
+      "id": "fed",
+      "archive_revision": "1a201f92a88d856ee940c02f8a41cf16a2b211a484e72ec0d1bccd66afc882b2",
+      "text": "Бессент назвал энергетические последствия событий вокруг Ирана временными.",
+      "companies": [],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Это оценка Бессента, решение ФРС не объявлено."
+    },
+    {
+      "id": "cerebras",
+      "archive_revision": "e1471eb642bea823a3cb6e22064655bee45a0fe1cf6643464bd46dd412a79918",
+      "text": "Cerebras ожидает выручку основного бизнеса в четвёртом квартале в диапазоне 310–330 млн долларов.",
+      "companies": [],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Это прогноз, а не полученная выручка."
+    },
+    {
+      "id": "msci",
+      "archive_revision": "355c7cadd6d89eea30d6659510d9be2f9dedf7b2cb7dc0921d31417f88aeb034",
+      "text": "Сегодня ожидается решение MSCI по акциям Strategy.",
+      "companies": [],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Само решение не приведено."
+    },
+    {
+      "id": "vodka",
+      "archive_revision": "5130bf607fa09a9ae196c645772b9ac776065f2659671d02c32adc1e23cb89c3",
+      "text": "В публикации прогнозируют снижение потребления водки в России к концу десятилетия.",
+      "companies": [],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Прогноз потребления, эмитент не назван."
+    },
+    {
+      "id": "macro",
+      "archive_revision": "eae71b624ceafa161864df3cf9e96922a813f8294d857138e2c43cc36bcedb4c",
+      "text": "Промпроизводство в США за октябрь снизилось на 0,4% к предыдущему месяцу.",
+      "companies": [],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Приведено месячное изменение."
+    },
+    {
+      "id": "btc",
+      "archive_revision": "e8fb71581a82ce3340e320b80abf649f8c76ad075e850b5592430b7d920eb484",
+      "text": "В сообщении указано, что биткоин торгуется ниже 62 тысяч долларов.",
+      "companies": [],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Нет цены фьючерса из контрольного каталога."
+    },
+    {
+      "id": "bloom",
+      "archive_revision": "6878ecc3685784a29f7a2713c70c410f9ebee3ce6929bb3e74af30377bf9bc7b",
+      "text": "В публикации оценивают состояние Пола Маккартни.",
+      "companies": [],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Сообщение о личном состоянии музыканта."
+    },
+    {
+      "id": "gaming",
+      "archive_revision": "5783159748d8b920bd7842c3d152c9ce16ae18a98211d5ff626c073ab9a52ce3",
+      "text": "Около 12,5 млн американских игроков планируют взять отгул, говорится в публикации.",
+      "companies": [],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Планы опрошенных не равны продажам игры."
+    },
+    {
+      "id": "sky",
+      "archive_revision": "543d75faa5980dacd0c173bcf4d680fbbe322e40d3fe5b441c1d0669dd7769de",
+      "text": "Проект Sky объявил о запуске выкупа и сжигания токенов.",
+      "companies": [],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Речь о токенах, не об акциях эмитентов каталога."
+    },
+    {
+      "id": "alex",
+      "archive_revision": "39c3cfed041c52fcaba50f0e69896385bcab479ffe27fa27bcd2df4abed0f859",
+      "text": "Сообщается о бывшем министре экономики Сербии и директоре белградских электростанций.",
+      "companies": [],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "В заголовке нет конкретной связи с эмитентами каталога."
+    },
+    {
+      "id": "event-start",
+      "archive_revision": "225b322e35d017260d3df6b1a7e1598e83a78068f84f0eca82dc81a03bd79f9b",
+      "text": "В Дублине началась встреча американских представителей с Зеленским.",
+      "companies": [],
+      "novelty": "unmatched",
+      "related": null,
+      "fact": "Начало встречи само по себе не устанавливает её результат."
+    }
+  ]
+}

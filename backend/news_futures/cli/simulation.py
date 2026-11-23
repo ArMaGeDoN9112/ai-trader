@@ -36,3 +36,13 @@ def show(args: Namespace) -> int:
     result = json.loads((args.directory / 'trace.json').read_text(encoding='utf-8'))
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
+
+
+def benchmark(args: Namespace) -> int:
+    from news_futures.benchmark import run
+    return run(args)
+
+
+def latency(args: Namespace) -> int:
+    from news_futures.latency import report
+    return report(args)
