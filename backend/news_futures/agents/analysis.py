@@ -142,7 +142,11 @@ def run_analysis(
             ).invoke(messages)
             raw = response.get('raw') if isinstance(response, dict) else None
         else:
-            raw = model.bind_tools([schema, *reads], tool_choice='required', parallel_tool_calls=False).invoke(messages)
+            raw = model.bind_tools(
+                [schema, *reads], tool_choice='required',
+                strict=True if role.aggregator == 'openrouter' else None,
+                parallel_tool_calls=False if role.aggregator == 'groq' else None,
+            ).invoke(messages)
         if not isinstance(raw, AIMessage):
             raise RuntimeErrorInfo('invalid_model_response')
         metadata = raw.response_metadata

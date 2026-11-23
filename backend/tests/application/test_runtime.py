@@ -410,6 +410,8 @@ class RuntimeAcceptance(RiskFixture):
         for index, request in enumerate(endpoint.requests):
             if index in (1, 2, 3, 5):
                 self.assertEqual(request['tool_choice'], 'required')
+                self.assertNotIn('parallel_tool_calls', request)
+                self.assertTrue(all(tool['function']['strict'] for tool in request['tools']))
             else:
                 self.assertNotIn('tools', request)
                 self.assertEqual(request['response_format']['type'], 'json_schema')
