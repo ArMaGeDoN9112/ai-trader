@@ -1,5 +1,6 @@
 """Serve the local operator API."""
 
+import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 import json
@@ -31,8 +32,33 @@ from news_futures.api.supervisor import Worker
 from news_futures.api.trades import trades_view
 from news_futures.brokers.futures_catalog import active_futures
 from news_futures.brokers.tbank import TBankReader, limit_broker_read, sandbox_client
-from news_futures.common.errors import RuntimeErrorInfo
+from news_futures.common.errors import CredentialsError, RuntimeErrorInfo
+from news_futures.credentials import load_token
 from news_futures.dataflows.publications import utc_now
+
+
+async def probe_llm(client: httpx.AsyncClient, provider: str, url: str) -> dict[str, Any]:
+    started = monotonic()
+    try:
+        token = load_token(provider, 'api_key')
+        async with asyncio.timeout(4):
+            response = await client.get(url, headers={'Authorization': f'Bearer {token}'})
+        response.raise_for_status()
+        reason = None
+    except CredentialsError:
+        reason = 'credentials_unavailable'
+    except (TimeoutError, httpx.TimeoutException):
+        reason = 'timeout'
+    except httpx.HTTPStatusError as error:
+        reason = f'http_{error.response.status_code}'
+    except httpx.RequestError as error:
+        reason = type(error).__name__
+    return {
+        'state': 'connected' if reason is None else 'unavailable',
+        'reason': reason,
+        'latency_ms': round((monotonic() - started) * 1000),
+        'checked_at': utc_now().isoformat(),
+    }
 
 
 class Operator:
@@ -50,7 +76,22 @@ class Operator:
         self.market_lock = Lock()
         self.market_cache: dict[str, Any] = {}
         self.market_until = 0.0
+        self.llm_health_lock = asyncio.Lock()
+        self.llm_health_cache: dict[str, Any] = {}
+        self.llm_health_until = 0.0
         self.session = token_urlsafe(32)
+
+    async def llm_health(self) -> dict[str, Any]:
+        async with self.llm_health_lock:
+            if monotonic() >= self.llm_health_until:
+                async with httpx.AsyncClient() as client:
+                    groq, openrouter = await asyncio.gather(
+                        probe_llm(client, 'groq', 'https://api.groq.com/openai/v1/models'),
+                        probe_llm(client, 'openrouter', 'https://openrouter.ai/api/v1/key'),
+                    )
+                self.llm_health_cache = {'groq': groq, 'openrouter': openrouter}
+                self.llm_health_until = monotonic() + 25
+            return self.llm_health_cache
 
     def account_balance(self) -> dict[str, Any]:
         with sandbox_client(self.ca_file, read_only=True) as client, limit_broker_read(4):
@@ -149,6 +190,10 @@ def create_app(operator: Operator, host: str) -> FastAPI:
     def account_balance() -> JSONResponse:
         with read_errors('balance_unavailable'):
             return JSONResponse(operator.account_balance())
+
+    @reads.get('/llm-health')
+    async def llm_health() -> dict[str, Any]:
+        return await operator.llm_health()
 
     @reads.get('/tickers')
     def tickers() -> JSONResponse:

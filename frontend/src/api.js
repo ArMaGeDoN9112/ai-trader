@@ -76,6 +76,9 @@ export const time = value => value && Number.isFinite(Date.parse(value)) ? dateF
 const labels = {
   stopped: 'Остановлен', starting: 'Запускается', running: 'Работает', stopping: 'Останавливается',
   failed: 'Ошибка', connected: 'Подключён', unknown: 'Неизвестно', unavailable: 'Недоступен',
+  credentials_unavailable: 'Проверьте API-ключ в настройках доступа', timeout: 'Истекло время ожидания',
+  ConnectError: 'Ошибка соединения (ConnectError)',
+  http_401: 'Ключ не принят (HTTP 401)', http_403: 'Доступ запрещён (HTTP 403)',
   observation: 'Наблюдение', sandbox: 'Песочница', none: 'Нет', confirmed: 'Подтверждена',
   test_news_queued: 'Новость добавлена в очередь.',
   invalid_test_news: 'Введите текст новости длиной от 1 до 4000 символов.',

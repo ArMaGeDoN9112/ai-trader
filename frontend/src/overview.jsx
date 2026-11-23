@@ -5,6 +5,15 @@ import { Badge, DecisionList, Empty, Facts, Notice, Panel, PositionValue } from 
 
 const rubles = new Intl.NumberFormat('ru-RU', { style: 'currency', currency: 'RUB' });
 
+function ServiceStatus({ name, check }) {
+  const state = check?.state || 'unknown';
+  return <div className="service-status">
+    <div><strong>{name}</strong><Badge value={state} /></div>
+    <small>{[check?.reason ? label(check.reason) : null, check?.latency_ms != null ? `${check.latency_ms} мс` : null,
+      check?.checked_at ? time(check.checked_at) : null].filter(Boolean).join(' · ') || 'Ожидаем проверку'}</small>
+  </div>;
+}
+
 function SignalArt() {
   return <svg className="signal-art" viewBox="0 0 400 226" fill="none" aria-hidden="true">
     <defs>
@@ -36,7 +45,12 @@ export function Overview({ status, news, online, busy, command, controls }) {
   const dialog = useRef(null);
   const [confirmation, setConfirmation] = useState(null);
   const balance = useResource('/api/account-balance', 0, 25000);
+  const llmHealth = useResource('/api/llm-health', 0, 25000);
   const account = balance.error ? null : balance.data;
+  const panelError = { state: 'unknown', reason: 'Панель не получила результаты проверки' };
+  const tbankCheck = balance.error === 'balance_unavailable' ? { state: 'unavailable', reason: 'Портфель песочницы недоступен' }
+    : balance.error ? panelError
+    : account ? { state: 'connected', reason: 'Портфель песочницы', checked_at: account.checked_at } : null;
   const { broker, worker, pause } = status;
   const current = online ? broker?.current : null;
   const last = broker?.last_confirmed;
@@ -77,6 +91,13 @@ export function Overview({ status, news, online, busy, command, controls }) {
     </section>
     {online && status.failure && <Notice error>{label(status.failure)} {status.exit_code != null && 'Код завершения ' + status.exit_code + '.'}</Notice>}
     {online && status.journal_error && <Notice error>{label('journal_error')}</Notice>}
+    <Panel title="Связь с сервисами" icon={Radio}>
+      <div className="service-statuses">
+        <ServiceStatus name="Groq" check={llmHealth.error ? panelError : llmHealth.data?.groq} />
+        <ServiceStatus name="OpenRouter" check={llmHealth.error ? panelError : llmHealth.data?.openrouter} />
+        <ServiceStatus name="T‑Bank" check={tbankCheck} />
+      </div>
+    </Panel>
     <div className="metrics">
       <Metric title="Обработчик" value={label(online ? worker : 'unknown')} caption={status.mode ? label(status.mode) : 'Рабочий режим'}
         icon={Activity} tone="purple" />

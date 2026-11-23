@@ -18,6 +18,7 @@ from urllib.request import urlopen
 from uuid import uuid4
 
 import httpx
+from fastapi.testclient import TestClient
 from uvicorn import Config, Server
 from websockets.sync.client import connect
 
@@ -88,6 +89,42 @@ time.sleep(0.25)
 with (directory / 'stops').open('a') as stops:
     stops.write(run_id + '\\n')
 """
+
+
+class ServiceHealthTest(unittest.TestCase):
+    def test_llm_health_reports_each_provider_and_shares_recent_checks(self) -> None:
+        worker = Worker(Path(self.enterContext(TemporaryDirectory())), {}, [], b'')
+        operator = Operator(worker, [])
+        client = self.enterContext(TestClient(create_app(operator, 'testserver')))
+        path = '/api/llm-health'
+        session = {'X-Operator-Session': operator.session}
+        self.assertEqual(client.get(path).status_code, 403)
+        requests: list[str] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            requests.append(str(request.url))
+            if request.url.host == 'api.groq.com':
+                self.assertEqual(request.headers['Authorization'], 'Bearer groq-secret')
+                return httpx.Response(200, json={'data': []})
+            self.assertEqual(request.headers['Authorization'], 'Bearer openrouter-secret')
+            raise httpx.ConnectError('private network details', request=request)
+
+        with patch('news_futures.api.server.load_token', side_effect=lambda provider, key: provider + '-secret'), \
+                patch('news_futures.api.server.httpx.AsyncClient', return_value=httpx.AsyncClient(
+                    transport=httpx.MockTransport(respond),
+                )):
+            response = client.get(path, headers=session)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(client.get(path, headers=session).json(), response.json())
+
+        checks = response.json()
+        self.assertEqual(checks['groq']['state'], 'connected')
+        self.assertIsNone(checks['groq']['reason'])
+        self.assertEqual(checks['openrouter']['state'], 'unavailable')
+        self.assertEqual(checks['openrouter']['reason'], 'ConnectError')
+        self.assertGreaterEqual(checks['openrouter']['latency_ms'], 0)
+        self.assertNotIn('private network details', response.text)
+        self.assertCountEqual(requests, ['https://api.groq.com/openai/v1/models', 'https://openrouter.ai/api/v1/key'])
 
 
 class OperatorTest(unittest.TestCase):

@@ -104,6 +104,10 @@ h1 { font-size: clamp(2.15rem, 4vw, 3rem); font-weight: 720; line-height: 1.06; 
 .panel-title { min-width: 0; }
 .panel-title h2 { font-size: 1.05rem; letter-spacing: -.015em; }
 .panel-title p { font-size: .82rem; color: var(--muted); margin-top: 3px; }
+.service-statuses { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; }
+.service-status { border-top: 1px solid var(--border); padding-top: 9px; }
+.service-status > div { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.service-status small { display: block; margin-top: 4px; overflow-wrap: anywhere; }
 .text-link, .detail-nav a, .sources-list a { display: inline-flex; gap: 6px; align-items: center; min-height: 36px; font-weight: 620; font-size: .85rem; }
 .detail-nav { display: flex; justify-content: space-between; flex-wrap: wrap; }
 .facts { margin: 0; }
