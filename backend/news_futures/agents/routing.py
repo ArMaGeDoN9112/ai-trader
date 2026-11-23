@@ -230,6 +230,7 @@ def select_candidates(choose: Choose, model: str, text: str, company_catalog: by
     record.update(status='failed' if error else 'completed', at=utc_now().isoformat(), error=error,
                   selected=sorted(selected), candidates=sorted(candidates) if not error else [],
                   answers={key: answer.model_dump(mode='json') for key, answer in decision.answers.items()},
+                  usage=metadata.usage.model_dump(mode='json') if metadata and metadata.usage else None,
                   actual_model=metadata.model if metadata else None, provider=metadata.provider if metadata else None)
     replace_json(output, record)
     return {'error': error, 'candidates': record['candidates']}

@@ -35,6 +35,20 @@ def fields(record: dict[str, Any], *keys: str) -> dict[str, Any]:
     return {key: record[key] for key in keys if key in record}
 
 
+def token_usage(sources: list[object]) -> dict[str, int | bool | None] | None:
+    if not sources:
+        return None
+    usage = [source if isinstance(source, dict) else {} for source in sources]
+    totals: dict[str, int | bool | None] = {}
+    partial = False
+    for key in ('input', 'output'):
+        counts = [count for source in usage if type(count := source.get(f'{key}_tokens')) is int and count >= 0]
+        totals[key] = sum(counts) if counts else None
+        partial |= len(counts) < len(usage)
+    known = [count for count in totals.values() if count is not None]
+    return totals | {'total': sum(known) if known else None, 'partial': partial}
+
+
 def response(record: dict[str, Any]) -> dict[str, Any]:
     output = fields(record, 'output', 'raw_output', 'refusal', 'requested_model', 'actual_model',
                     'aggregator', 'provider', 'error')
@@ -317,11 +331,16 @@ def trace_view(root: Path, account: str, key: str) -> dict[str, Any] | None:
         event = next((row for row in history if row.get('decision_id') == result.get('decision_id')), history[0])
         publication = edition(event['publication'])
         steps: list[dict[str, Any]] = []
+        trace_usage: list[object] = []
 
         def step(id: str, kind: str, status: str, *, at: str | None = None, saved_at: str | None = None,
-                 input: object = None, output: object = None, sort_at: str | None = None) -> None:
+                 input: object = None, output: object = None, sort_at: str | None = None,
+                 usage: list[object] | None = None) -> None:
+            measurements = usage or []
+            trace_usage.extend(measurements)
             steps.append({'id': id, 'kind': kind, 'status': status, 'at': at, 'saved_at': saved_at,
-                          'input': input, 'output': output, '_sort_at': sort_at or at or saved_at or '\uffff'})
+                          'input': input, 'output': output, 'usage': token_usage(measurements),
+                          '_sort_at': sort_at or at or saved_at or '\uffff'})
 
         step('publication', 'publication', 'saved', at=publication.get('received_at'), output=publication)
         routed = False
@@ -333,7 +352,9 @@ def trace_view(root: Path, account: str, key: str) -> dict[str, Any] | None:
                 'coordinator', 'tool_selection', 'analyst', 'critic', *TOOLS,
             } else 'agent_tool', call['status'], at=call.get('started_at'), input=call.get('input'),
                  output=fields(call, 'output', 'arguments', 'tool', 'tool_call_id', 'error', 'requested_model', 'actual_model',
-                               'provider', 'latency_ms', 'cost', 'usage', 'handoff_to'))
+                               'provider', 'latency_ms', 'cost', 'usage', 'handoff_to'),
+                 usage=[call.get('usage')] if kind in ('coordinator', 'tool_selection', 'analyst', 'critic')
+                 and call['status'] != 'skipped' else None)
         for route in route_attempts(directory):
             running = route.name == 'route' and result.get('status') == 'processing'
             category_path = route / 'category.json'
@@ -343,7 +364,9 @@ def trace_view(root: Path, account: str, key: str) -> dict[str, Any] | None:
                     category['status'] = 'skipped'
                 step(f'0/{route.name}-category', 'category', category['status'],
                      at=category.get('at'), saved_at=when(category_path, {}) or None,
-                     output=category)
+                     output=category,
+                     usage=[category.get('usage')]
+                     if 'categories' in category and category['status'] != 'processing' else None)
                 if category['status'] != 'completed' or not category.get('candidates'):
                     continue
             path = route / 'trace.json'
@@ -358,11 +381,15 @@ def trace_view(root: Path, account: str, key: str) -> dict[str, Any] | None:
                  input={'publication': publication, 'companies': {
                      company: catalog[company] for batch in batches for company in batch.get('company_ids', [])
                      if company in catalog
-                 }}, output=fields(record, 'error', 'links', 'requested_model', 'actual_model') | {'batches': batches})
+                 }}, output=fields(record, 'error', 'links', 'requested_model', 'actual_model') | {'batches': batches},
+                 usage=[batch.get('usage') for batch in batches])
         instrument_path = directory / 'instrument.json'
         if selection := artifact(instrument_path):
             step('instrument', 'instrument', selection['status'], at=selection['at'],
-                 saved_at=when(instrument_path, {}) or None, output=selection)
+                 saved_at=when(instrument_path, {}) or None, output=selection,
+                 usage=[(selection.get('metadata') or {}).get('usage')]
+                 if selection['status'] != 'processing' and (selection.get('candidates') or selection.get('selected'))
+                 and selection.get('error') != 'too_many_contract_candidates' else None)
         if position := artifact(directory / 'position-status.json'):
             step('0/position-status', 'position', position['status'], at=position.get('at'),
                  output=fields(position, 'reason', 'started_at', 'held_contract_id'))
@@ -374,7 +401,7 @@ def trace_view(root: Path, account: str, key: str) -> dict[str, Any] | None:
                  input=call.get('input') or {'publication': publication, 'search': event.get('search')},
                  output=fields(event, 'event_id', 'assessment', 'search', 'correction') | response(call) | {
                      'settings': fields(call.get('settings') or {}, 'aggregator', 'model', 'timeout_ms'),
-                 })
+                 }, usage=[call.get('usage')] if call else None)
         linked_cycle = None
         if events is not None:
             approval = persistent_path(directory / TEAM_DIRECTORY)
@@ -399,4 +426,5 @@ def trace_view(root: Path, account: str, key: str) -> dict[str, Any] | None:
             del item['_sort_at']
         return cast(dict[str, Any], visible(summary(key, event, result, set()) | {
             'publication': publication, 'steps': steps, 'cycle_id': linked_cycle,
+            'usage': token_usage(trace_usage),
         }))

@@ -92,9 +92,17 @@ export function Evidence({ value, publication = false }) {
   return <pre>{JSON.stringify(value, null, 2)}</pre>;
 }
 
-export function Step({ title, at, status, children, id, initiallyOpen }) {
+export function formatTokens(tokens) {
+  if (tokens?.total == null) return 'нет данных';
+  const count = value => value == null ? '—' : value.toLocaleString('ru-RU');
+  return count(tokens.total) + ' · вход ' + count(tokens.input) +
+    ' · выход ' + count(tokens.output) + (tokens.partial ? ' · частичный подсчёт' : '');
+}
+
+export function Step({ title, at, status, children, id, initiallyOpen, tokens }) {
   return <li className="step" data-id={id}>
-    <details open={initiallyOpen}><summary><span className="step-label"><strong>{title}</strong><small>{at}</small></span>
+    <details open={initiallyOpen}><summary><span className="step-label"><strong>{title}</strong><small>{at}</small>
+      {tokens && <small className="step-tokens">Токены · {formatTokens(tokens)}</small>}</span>
       {status && <Badge value={status} />}<ChevronRight className="step-arrow" size={17} />
     </summary><div className="step-content">{children}</div></details>
   </li>;

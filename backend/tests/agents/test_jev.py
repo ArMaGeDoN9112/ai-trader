@@ -92,7 +92,8 @@ class JevTests(unittest.TestCase):
                     self.assertEqual(body['state']['company_1']['description'], description)
                     self.assertNotIn('description', body['state']['company_0'])
                     answers = {key: answer('none') for key in body['questions']}
-                return httpx.Response(200, json={'model': body['model'], 'id': 'decision', 'answers': answers})
+                return httpx.Response(200, json={'model': body['model'], 'id': 'decision', 'answers': answers,
+                                                  'usage': {'input_tokens': 25, 'output_tokens': 5}})
 
             trace = route_publication(config, publication, catalog, root / 'run',
                                       decisions=lambda: choices(httpx.MockTransport(respond), 'secret'),
@@ -105,6 +106,7 @@ class JevTests(unittest.TestCase):
             category = json.loads((root / 'run' / 'category.json').read_bytes())
             self.assertEqual(category['selected'], ['oil'])
             self.assertEqual(category['candidates'], ['asset-0', 'asset-2', 'asset-3'])
+            self.assertEqual(category['usage'], {'input_tokens': 25, 'output_tokens': 5, 'cost': None})
 
             failed = route_publication(config, publication, catalog, root / 'failed',
                                        decisions=lambda: choices(httpx.MockTransport(lambda _: httpx.Response(502)), 'secret'),

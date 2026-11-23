@@ -406,8 +406,9 @@ class OperatorTest(unittest.TestCase):
                     db.exec_driver_sql("INSERT INTO revisions VALUES (%s, %s, 0, 'pending', NULL)", (key, record))
                     events.db.exec_driver_sql('INSERT INTO event_revisions VALUES (%s, %s, %s)',
                                       (key, record, json.dumps(bindings)))
+                    details = event | {'call': {'usage': {'input_tokens': 9, 'output_tokens': 1}}} if bindings else event
                     events.db.exec_driver_sql('INSERT INTO event_decisions (revision, details) VALUES (%s, %s)',
-                                      (key, json.dumps(event)))
+                                      (key, json.dumps(details)))
         archive = Archive(self.root / 'publications')
         with closing(archive.db):
             archive.initialize_runtime()
@@ -421,13 +422,16 @@ class OperatorTest(unittest.TestCase):
         replace_json(directory / 'instrument.json', {
             'at': earlier.isoformat(), 'status': 'completed', 'requested_model': 'typesafe/jev-1.14',
             'selected': {'ticker': 'ABCZ6', 'company_id': 'company', 'contract_id': 'future'},
+            'metadata': {'usage': {'input_tokens': 40, 'output_tokens': 10}},
         })
         replace_json(directory / 'runtime.json', {'session': 'private-session-path', 'api_key': 'private-key'})
         replace_json(agent / 'trace.json', {'calls': [
             {'id': '1', 'kind': 'analyst', 'started_at': now.isoformat(), 'status': 'completed', 'handoff_to': 'critic',
+             'usage': {'input_tokens': 12, 'output_tokens': 8, 'total_tokens': 20},
              'output': {'reason': 'Полный ответ аналитика. api_hash = "private-hash-in-text"',
                         'api_key': 'private-key-in-output'}},
             {'id': '2', 'kind': 'critic', 'started_at': (now + timedelta(seconds=1)).isoformat(), 'status': 'completed',
+             'usage': {'input_tokens': 10, 'output_tokens': 0},
              'output': {'approved': False, 'objections': ['Нет подтверждения']}},
         ]})
         return revision, unlinked.revision_key(), agent
@@ -506,11 +510,15 @@ class OperatorTest(unittest.TestCase):
         self.assertEqual(trace['status'], 'skipped')
         self.assertEqual(trace['reason'], 'no_company_link')
         self.assertEqual([step['id'] for step in trace['steps']], ['publication', 'event', 'outcome'])
+        self.assertIsNone(trace['usage'])
         self.assertEqual(self.request('GET', '/api/trace?revision=../runtime.json', **session)[0], 404)
         code, body = self.request('GET', '/api/trace?revision=' + revision, **session)
         self.assertEqual(code, 200)
         trace = json.loads(body)
         self.assertEqual(trace['status'], 'rejected')
+        self.assertEqual(trace['usage'], {'input': 71, 'output': 19, 'total': 90, 'partial': False})
+        measures = {step['id']: step['usage']['total'] for step in trace['steps'] if step['usage'] is not None}
+        self.assertEqual(measures, {'event': 10, 'instrument': 50, '0/agent/1': 20, '0/agent/2': 10})
         self.assertIn('Нет подтверждения', body)
         self.assertIn('Полный ответ аналитика', body)
         self.assertNotIn('private-', body)
@@ -540,13 +548,14 @@ class OperatorTest(unittest.TestCase):
         interrupted.mkdir(parents=True)
         completed.mkdir()
         replace_json(interrupted / 'catalog.json', {'example-id': {'names': ['Технический каталог']}})
-        replace_json(interrupted / 'batch-001.json', {'company_ids': ['example-id'], 'answers': {}, 'error': None})
+        replace_json(interrupted / 'batch-001.json', {'company_ids': ['example-id'], 'answers': {}, 'error': None,
+                                                     'usage': {'input_tokens': 100, 'output_tokens': 20}})
         replace_json(interrupted / 'batch-002.json', {'company_ids': ['another-id'], 'error': 'http_502'})
         replace_json(interrupted / 'trace.json', {'status': 'failed', 'error': 'http_502', 'links': None,
                                                   'actual_model': 'parallel/decisions-fast-20261106'})
         replace_json(completed / 'category.json', {
             'status': 'completed', 'categories': {'financial': 'Финансы'}, 'selected': ['financial'],
-            'candidates': ['company'],
+            'candidates': ['company'], 'usage': {'input_tokens': 25, 'output_tokens': 5},
         })
         replace_json(completed / 'trace.json', {'status': 'completed', 'links': []})
         catalog = self.root / 'catalog.json'
@@ -620,13 +629,16 @@ class OperatorTest(unittest.TestCase):
             evaluate(f'document.querySelector("#recent a[href^=\'#trace/{unlinked}\']").click()')
             expect(f'location.hash.startsWith("#trace/{unlinked}") && '
                    'document.querySelector("#trace-steps")?.innerText.includes("Сопоставление события")')
+            expect('document.querySelector(".trace-token-summary")?.textContent.includes('
+                   '"150 · вход 125 · выход 25 · частичный подсчёт")')
             event_step = 'document.querySelector(\'[data-id="event"]\')'
             evaluate(f'{event_step}.querySelector("summary").click()')
             counts = f'Array.from({event_step}.querySelectorAll(".facts dd")).slice(0,3).map(x => x.innerText)'
             expect(f'{event_step}.innerText.includes("Сервис модели не ответил") && '
                    f'{event_step}.innerText.includes("Groq") && {event_step}.innerText.includes("60 с") && '
                    f'{counts}.join(",") === "19,17,8" && '
-                   f'!{event_step}.querySelector("pre")')
+                   f'!{event_step}.querySelector("pre") && '
+                   f'{event_step}.querySelector(".step-tokens").textContent.includes("нет данных")')
             evaluate(f'{event_step}.querySelector(".trace-technical summary").click()')
             expect(f'{event_step}.querySelector("pre")?.innerText.includes("candidate-0")')
             category = 'document.querySelector(\'[data-id="0/route-category"]\')'
@@ -636,6 +648,7 @@ class OperatorTest(unittest.TestCase):
             evaluate(f'{failed_route}.querySelector("summary").click()')
             expect(f'{failed_route}.innerText.includes("HTTP 502") && '
                    f'{failed_route}.innerText.includes("1 из 2 отправленных") && '
+                   f'{failed_route}.querySelector(".step-tokens").textContent.includes("120 · вход 100 · выход 20") && '
                    f'!{failed_route}.innerText.includes("Связей с компаниями не найдено") && '
                    f'!{failed_route}.querySelector("pre")')
             evaluate(f'{failed_route}.querySelector(".trace-technical summary").click()')
@@ -648,7 +661,7 @@ class OperatorTest(unittest.TestCase):
             expect('!document.querySelector("#recent-telegram")')
             expect('window.innerWidth === 1440 && document.documentElement.scrollWidth === document.documentElement.clientWidth')
             cdp('Emulation.setDeviceMetricsOverride', width=375, height=720, deviceScaleFactor=1, mobile=False)
-            expect('window.innerWidth === 375 && document.querySelectorAll("nav a").length === 6 && '
+            expect('window.innerWidth === 375 && document.querySelectorAll("nav a").length === 7 && '
                    'document.documentElement.scrollWidth === document.documentElement.clientWidth')
             search('xyz')
             expect('document.querySelector("#company-name")?.textContent === "Компания Б"')
@@ -693,6 +706,7 @@ class OperatorTest(unittest.TestCase):
             evaluate('document.querySelector("[data-node=analyst]").click()')
             expect(f'{graph_history}.querySelectorAll(".step").length === 1 && '
                    f'{graph_history}.innerText.includes("Полный ответ аналитика") && '
+                   f'{graph_history}.querySelector(".step-tokens").textContent.includes("20 · вход 12 · выход 8") && '
                    f'!{graph_history}.innerText.includes("private-key-in-output")')
             evaluate('document.querySelector("#trace-steps details").open = true; window.scrollTo(0, 550)')
             expect('window.scrollY === 550 && !document.querySelector("#trace-steps img")')

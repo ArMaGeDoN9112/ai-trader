@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { ArrowLeft, ChevronRight, Workflow } from 'lucide-react';
 import { bindingLabel, companyName, contractName, label, query, route, time, useResource } from './api';
 import { TraceGraph } from './trace-graph';
-import { Badge, Empty, Evidence, Facts, Notice, Panel, SourceLinks, Step } from './ui';
+import { Badge, Empty, Evidence, Facts, Notice, Panel, SourceLinks, Step, formatTokens } from './ui';
 
 const steps = {
   publication: 'Исходная публикация', source: 'Получение публикации',
@@ -228,6 +228,9 @@ export function Trace({ revision, from, news, refresh }) {
       {data?.critic_status && <div className="agent-trace-summary">
         {data.critic_status && <span>Критик · {label(data.critic_status)}</span>}
       </div>}
+      {data && <div className="agent-trace-summary"><span className="trace-token-summary">
+        <strong>Токены за трассу</strong> · {formatTokens(data.usage)}
+      </span></div>}
       {data?.reason && <Notice error={data.status === 'failed'}>{label(eventError || data.reason)}</Notice>}
       {!data && !error && <Empty>Загрузка трассы…</Empty>}
     </Panel>
@@ -237,7 +240,8 @@ export function Trace({ revision, from, news, refresh }) {
     {data && <Panel title="Хронология" icon={Workflow}>
       <ul id="trace-steps" className="timeline">{data?.steps.map(step => <Step key={step.id} id={step.id}
         title={step.id.includes('/agent/') && agentRoles[step.kind] || traceTitle(step)}
-        status={step.status} at={step.at ? time(step.at) : step.saved_at ? 'Сохранено ' + time(step.saved_at) : 'Время не сохранено'}>
+        status={step.status} tokens={step.usage}
+        at={step.at ? time(step.at) : step.saved_at ? 'Сохранено ' + time(step.saved_at) : 'Время не сохранено'}>
         <TraceEvidence step={step} news={news} />
       </Step>)}</ul>
     </Panel>}

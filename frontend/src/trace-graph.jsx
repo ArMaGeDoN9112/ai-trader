@@ -125,7 +125,7 @@ export function TraceGraph({ steps, names, title, renderEvidence }) {
         </ul>}
         <h4>{tools.has(selected.id) || Object.hasOwn(roleNames, selected.id) ? 'История вызовов' : 'История обработки'}</h4>
         {selected.steps.length ? <ul key={selected.id} className="timeline">
-          {selected.steps.map((step, index) => <Step key={step.id} title={title(step)} status={step.status}
+          {selected.steps.map((step, index) => <Step key={step.id} title={title(step)} status={step.status} tokens={step.usage}
             at={step.at ? time(step.at) : step.saved_at ? 'Сохранено ' + time(step.saved_at) : 'Время не сохранено'}
             initiallyOpen={index === 0 && selected.id !== 'publication'}>{renderEvidence(step)}</Step>)}
         </ul> : <Empty>Передача задачи записана. Вызов пока не сохранён.</Empty>}
