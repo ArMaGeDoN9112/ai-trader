@@ -16,7 +16,7 @@ from threading import Event
 from types import SimpleNamespace
 from typing import Any, cast
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 
@@ -29,7 +29,7 @@ from tests.support.telegram import ControlledTransport
 from news_futures.cli import main
 from news_futures.llm_clients.groq import GroqChat
 from news_futures.schemas.contracts import Review, RoleSettings
-from news_futures.storage.database import archive_exists
+from news_futures.storage.database import archive_exists, connect, lock_key
 from news_futures.storage.locks import exclusive_operation
 from news_futures.storage.events import EventArchive
 from news_futures.storage.checkpoints import checkpoint_serializer
@@ -125,6 +125,7 @@ class RuntimeAcceptance(RiskFixture):
         self.rbc.messages = [replace(self.rbc.original, source=self.rbc.source.id, text='')]
         client = AsyncMock(return_value=SimpleNamespace(pts=1, qts=0, seq=1, date=utc_now()))
         client.get_me.return_value = SimpleNamespace(id=1)
+        client.add_event_handler = Mock()
         self.enterContext(patch('news_futures.dataflows.telegram.open_client', return_value=client))
         self.enterContext(patch('news_futures.dataflows.telegram.TelethonTransport', return_value=self))
         self.enterContext(patch('news_futures.startup.load_token', return_value='test-key'))
@@ -758,6 +759,85 @@ class RuntimeAcceptance(RiskFixture):
               patch('builtins.print')):
             self.assertEqual(asyncio.run(run_runtime(self.profile.with_name('refresh.json'), False)), 0)
         self.assertGreaterEqual(self.fetch_futures.call_count, 2)
+
+    def test_collection_continues_when_rabbitmq_publish_fails(self) -> None:
+        settings = load_settings(self.profile)
+        self.market.differences.append(Difference(self.market.pts, [], timeout=1))
+        now = utc_now()
+        incoming = replace(self.market.original, external_id='after-failure', published_at=now, received_at=now)
+
+        async def collect_after_failure() -> None:
+            loop = asyncio.get_running_loop()
+            publish_attempted = asyncio.Event()
+
+            def publish() -> None:
+                loop.call_soon_threadsafe(publish_attempted.set)
+                raise ConnectionError('RabbitMQ unavailable')
+
+            with patch('news_futures.delivery.RevisionProducer.publish_pending', side_effect=publish):
+                task = asyncio.create_task(run_runtime(settings, False, channels=['markettwits']))
+                try:
+                    async with asyncio.timeout(5):
+                        await publish_attempted.wait()
+                        self.market.differences.append(Difference(self.market.pts + 1, [incoming]))
+                        with Archive(settings.publications) as archive:
+                            while archive.latest_revision(incoming.record()['id']) is None:
+                                await asyncio.sleep(0.05)
+                finally:
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+
+        with patch('builtins.print'):
+            asyncio.run(collect_after_failure())
+
+    def test_stop_waits_for_active_delivery_before_releasing_directory(self) -> None:
+        from time import monotonic, sleep
+
+        settings = load_settings(self.profile)
+        run_id = 'draining-run'
+        directory_lock = settings.data_dir / 'runtime-lock'
+
+        async def cancel_session() -> None:
+            loop = asyncio.get_running_loop()
+            collecting, delivery_started = asyncio.Event(), asyncio.Event()
+
+            async def consume(*args: Any, **kwargs: Any) -> int:
+                collecting.set()
+                await asyncio.Future[None]()
+                return 0
+
+            def active_delivery() -> None:
+                with connect(settings.publications) as db:
+                    db.exec_driver_sql('SELECT pg_advisory_lock_shared(%s)',
+                                       (lock_key(settings.publications, 'active-deliveries'),))
+                    loop.call_soon_threadsafe(delivery_started.set)
+                    deadline = monotonic() + 5
+                    while monotonic() < deadline:
+                        with exclusive_operation(settings.publications, run_id) as stopped:
+                            if stopped:
+                                with exclusive_operation(directory_lock) as acquired:
+                                    self.assertFalse(acquired)
+                                return
+                        sleep(0.01)
+                    self.fail('Runtime did not stop accepting deliveries')
+
+            with patch('news_futures.startup.run_telegram', side_effect=consume):
+                task = asyncio.create_task(run_runtime(settings, False, run_id=run_id))
+                try:
+                    await asyncio.wait_for(collecting.wait(), 5)
+                    delivery = asyncio.create_task(asyncio.to_thread(active_delivery))
+                    await asyncio.wait_for(delivery_started.wait(), 5)
+                finally:
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                await delivery
+            with exclusive_operation(directory_lock) as acquired:
+                self.assertTrue(acquired)
+
+        with patch('builtins.print'):
+            asyncio.run(cancel_session())
 
     def test_restart_during_critic_skips_the_old_proposal_without_more_model_calls(self) -> None:
         self.sandbox()

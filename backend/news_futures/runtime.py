@@ -1,7 +1,6 @@
 """Run publication processing and broker monitoring for one local profile."""
 
-import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from contextlib import AbstractContextManager
 from datetime import datetime, timedelta
 import json
@@ -55,8 +54,6 @@ class Runtime:
         self.pause_version: str | None = None
         self.stop = stop if stop is not None else Event()
         self._refresh_lock = Lock()
-        self.failed = False
-        self.sources_ready = False
         self.position: OpenPosition | None = None
 
     def _pause(self) -> dict[str, Any]:
@@ -246,72 +243,3 @@ class Runtime:
             result['proposal'] = state['proposal']
         if 'critic_status' in state:
             result['critic_status'] = state['critic_status']
-
-
-async def run(
-    runtime: Runtime, channels: list[str], once: bool, *,
-    dispatch: Callable[[], None],
-    consume: Callable[[Callable[[], Awaitable[None]]], Awaitable[int]],
-    refresh_futures_catalog: Callable[[], None], on_phase: Callable[[str], None] | None,
-) -> int:
-    settings = runtime.settings
-    on_controls = runtime.on_controls
-    with runtime.storage.publications() as archive:
-        archive.initialize_runtime()
-        print(json.dumps({'mode': settings.mode, 'sources': channels, 'account_id': settings.account_id},
-                         ensure_ascii=False), flush=True)
-
-    async def in_worker(action: Callable[[], None]) -> None:
-        task = asyncio.create_task(asyncio.to_thread(action))
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            runtime.stop.set()
-            await task
-            raise
-
-    async def process() -> None:
-        if not runtime.sources_ready:
-            runtime.sources_ready = True
-            if on_phase is not None:
-                on_phase('running')
-            await in_worker(runtime.refresh)
-        await in_worker(dispatch)
-
-    async def monitor() -> None:
-        loop = asyncio.get_running_loop()
-        next_check = 0.0
-        while not runtime.stop.is_set():
-            try:
-                if loop.time() >= next_check:
-                    await in_worker(runtime.refresh)
-                    next_check = loop.time() + settings.broker_refresh_seconds
-                elif on_controls is not None:
-                    await in_worker(runtime.poll_controls)
-            except Exception as error:
-                print(json.dumps({'broker_monitor_error': error_code(error)}), flush=True)
-            await asyncio.sleep(min(1, settings.broker_refresh_seconds) if on_controls is not None
-                                else settings.broker_refresh_seconds)
-
-    async def refresh_catalog() -> None:
-        while not runtime.stop.is_set():
-            await asyncio.sleep(settings.futures_refresh_seconds)
-            await in_worker(refresh_futures_catalog)
-
-    await in_worker(runtime.refresh)
-    await in_worker(refresh_futures_catalog)
-    catalog_task = None if once else asyncio.create_task(refresh_catalog())
-    observer = None if once else asyncio.create_task(monitor())
-    try:
-        if on_phase is not None:
-            on_phase('sources')
-        source_code = await consume(process)
-        if once:
-            await in_worker(runtime.refresh)
-        return source_code or int(runtime.failed)
-    finally:
-        runtime.stop.set()
-        background_tasks = [task for task in (observer, catalog_task) if task is not None]
-        for task in background_tasks:
-            task.cancel()
-        await asyncio.gather(*background_tasks, return_exceptions=True)
