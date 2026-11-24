@@ -11,7 +11,8 @@ from uuid import uuid4
 import httpx
 
 from news_futures.credentials import load_token
-from news_futures.llm_clients.quota import QUOTA_PATH, OpenRouterQuota, QuotaTransport
+from news_futures.common.paths import QUOTA_PATH
+from news_futures.llm_clients.quota import OpenRouterQuota, QuotaTransport
 from news_futures.llm_clients.chat import chat_model
 from news_futures.llm_clients.decisions import choices
 from news_futures.storage.locks import exclusive_operation

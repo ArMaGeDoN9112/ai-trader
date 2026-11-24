@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import Connection
 from sqlalchemy.exc import DBAPIError
 
 from news_futures.storage.database import connect, has_table, initialize, lock_writes, transaction
@@ -31,13 +30,6 @@ WHERE NOT runtime_done AND revisions.status IN ('pending', 'context_only')
            AND result::json ->> 'reason' IN ('http_429', 'RateLimitError', 'OpenAIRateLimitError')
            AND result::json ->> 'decision_id' IS NULL))
 """
-
-
-def queue_rows(db: Connection, after: int = 0, limit: int = 51) -> list[dict[str, Any]]:
-    rows = db.exec_driver_sql(f"""
-        SELECT * FROM ({QUEUE_QUERY}) AS queue WHERE ordinal > %s ORDER BY ordinal LIMIT %s
-    """, (after, limit)).mappings()
-    return [dict(row) for row in rows]
 
 
 class Archive:
@@ -249,15 +241,12 @@ class Archive:
 
     def write_result(self, result: dict[str, Any]) -> None:
         self.db.exec_driver_sql('''
-            INSERT INTO runtime_decisions VALUES (%s, %s)
+            INSERT INTO runtime_decisions(revision, result) VALUES (%s, %s)
             ON CONFLICT (revision) DO UPDATE SET result = excluded.result
         ''', (result['revision'], json.dumps(result)))
         if result['status'] != 'processing':
             self.db.exec_driver_sql('UPDATE revisions SET runtime_done = true WHERE revision = %s',
                                     (result['revision'],))
-
-    def pending_revisions(self, after: int = 0, limit: int = 51) -> list[dict[str, Any]]:
-        return queue_rows(self.db, after, limit)
 
     def save_broker_status(self, status: dict[str, Any], last_confirmed: dict[str, Any] | None) -> None:
         with transaction(self.db):

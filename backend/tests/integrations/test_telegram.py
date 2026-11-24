@@ -86,7 +86,7 @@ class CollectionTest(unittest.IsolatedAsyncioTestCase):
         self.transport.messages = [newer, older]
         await ChannelCollector(self.transport, self.archive, self.transport.source.username, True, live_since=since).collect()
         self.archive.initialize_runtime()
-        self.assertEqual([row['revision'] for row in self.archive.pending_revisions()],
+        self.assertEqual([row['revision'] for row in RevisionQueue(self.archive).pending_revisions()],
                          [older.revision_key(), newer.revision_key()])
 
     async def test_existing_archive_recovers_skips_and_rate_limits_once(self) -> None:
@@ -102,12 +102,12 @@ class CollectionTest(unittest.IsolatedAsyncioTestCase):
             self.archive.db.exec_driver_sql('INSERT INTO runtime_decisions(revision, result) VALUES (%s, %s)',
                                            (item.revision_key(), json.dumps({'status': status, 'reason': reason})))
         self.archive.initialize_runtime()
-        self.assertEqual([row['revision'] for row in self.archive.pending_revisions()],
+        self.assertEqual([row['revision'] for row in RevisionQueue(self.archive).pending_revisions()],
                          [item.revision_key() for item in items[:3]])
         RevisionQueue(self.archive).cancel(items[1].revision_key())
         self.archive.save_result({'revision': items[0].revision_key(), 'status': 'context_only'})
         self.archive.initialize_runtime()
-        self.assertEqual([row['revision'] for row in self.archive.pending_revisions()], [items[2].revision_key()])
+        self.assertEqual([row['revision'] for row in RevisionQueue(self.archive).pending_revisions()], [items[2].revision_key()])
 
     async def test_unfinished_difference_requires_cursor_progress(self) -> None:
         await ChannelCollector(self.transport, self.archive, self.transport.source.username, True).collect()

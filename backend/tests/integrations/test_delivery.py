@@ -108,7 +108,7 @@ class DeliveryTest(unittest.TestCase):
                 self.assertTrue(entered.wait(10))
                 fresh = self.fresh()
                 fresh_msg, = RevisionQueue(self.archive).reserve()
-                self.assertEqual(RevisionQueue.snapshot(self.archive.path, after=0)[1]['history']['active'], 1)
+                self.assertEqual(RevisionQueue.snapshot(self.archive.path, after=0).lanes['history']['active'], 1)
                 RevisionQueue(self.archive).set_paused(True)
                 deliver(fresh_msg)
                 self.assertEqual(processed, [history])
@@ -121,7 +121,7 @@ class DeliveryTest(unittest.TestCase):
             finally:
                 released.set()
             future.result()
-        self.assertFalse(any(q['unfinished'] for q in RevisionQueue.snapshot(self.archive.path, after=0)[1].values()))
+        self.assertFalse(any(q['unfinished'] for q in RevisionQueue.snapshot(self.archive.path, after=0).lanes.values()))
 
     def test_retry_budget_duplicate_and_manual_retry(self) -> None:
         revision = self.fresh()
@@ -176,7 +176,7 @@ class DeliveryTest(unittest.TestCase):
             with Archive(self.archive.path) as worker:
                 self.assertIsNotNone(RevisionQueue(worker).claim(*msg, 'run', 'observation'))
         RevisionQueue(self.archive).set_slots('history', 1)
-        self.assertEqual(RevisionQueue.snapshot(self.archive.path, after=0)[1]['history']['active'], 2)
+        self.assertEqual(RevisionQueue.snapshot(self.archive.path, after=0).lanes['history']['active'], 2)
         self.archive.save_result(dict(revision=first[0], status='context_only'))
         self.assertFalse(RevisionQueue(self.archive).reserve())
         self.archive.save_result(dict(revision=second[0], status='context_only'))

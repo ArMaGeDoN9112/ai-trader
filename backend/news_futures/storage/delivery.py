@@ -1,13 +1,14 @@
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 import json
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import Connection, RowMapping
+from sqlalchemy import Connection
 
 from news_futures.dataflows.publications import TEST_SOURCE, utc_now
-from news_futures.llm_clients.quota import QUOTA_PATH
+from news_futures.common.paths import QUOTA_PATH
 from news_futures.storage.database import has_table, lock_key, read_archive, schema_name, transaction
 from news_futures.storage.publications import Archive, QUEUE_QUERY
 from news_futures.trading.sizing import MAX_NEWS_AGE
@@ -39,9 +40,42 @@ def _queue_lanes(db: Connection) -> dict[str, dict[str, Any]]:
     """).mappings()}
 
 
+def _queue_page(db: Connection, after: int, limit: int) -> list[dict[str, Any]]:
+    return [dict(row) for row in db.exec_driver_sql(f"""
+        SELECT * FROM ({ROUTED}) q WHERE ordinal > %s ORDER BY ordinal LIMIT %s
+    """, (after, limit)).mappings()]
+
+
+@dataclass(frozen=True)
+class QueueSnapshot:
+    paused: bool
+    lanes: dict[str, dict[str, Any]]
+    stats: dict[str, Any]
+    items: list[dict[str, Any]]
+    next: int | None
+
+
 class RevisionQueue:
     def __init__(self, archive: Archive) -> None:
         self._archive = archive
+
+    @staticmethod
+    def fresh_waiting(db: Connection, schema: str) -> bool:
+        return bool(db.exec_driver_sql(f"""
+            SELECT EXISTS (SELECT 1 FROM {schema}.revisions LEFT JOIN {schema}.runtime_decisions USING (revision)
+                CROSS JOIN {schema}.queue_controls
+                WHERE lane='fresh' AND quota_version IS NOT NULL AND NOT runtime_done AND status!='removed'
+                AND coalesce((result::json->>'deadline_at')::timestamptz,
+                             (publication::json->>'received_at')::timestamptz + timeout_seconds * interval '1 second') > now()
+                AND fresh>0 AND NOT EXISTS (SELECT 1 FROM {schema}.queue_pause))
+        """).scalar_one())
+
+    @staticmethod
+    def mark_quota_wait(db: Connection, schema: str, revision: str, version: int | None) -> None:
+        db.exec_driver_sql(f'UPDATE {schema}.revisions SET quota_version=%s WHERE revision=%s', (version, revision))
+
+    def pending_revisions(self, after: int = 0, limit: int = 51) -> list[dict[str, Any]]:
+        return _queue_page(self._archive.db, after, limit)
 
     def reserve(self) -> list[tuple[str, str, str]]:
         db = self._archive.db
@@ -142,10 +176,7 @@ class RevisionQueue:
             'inputs_saved': False,
         }
         result.update(status='processing', at=utc_now().isoformat())
-        self._archive.db.exec_driver_sql("""
-            INSERT INTO runtime_decisions(revision, result) VALUES (%s, %s)
-            ON CONFLICT (revision) DO UPDATE SET result = excluded.result
-        """, (row['revision'], json.dumps(result)))
+        self._archive.write_result(result)
         return row | {'publication': publication, 'result': result}
 
     def set_paused(self, paused: bool) -> None:
@@ -178,16 +209,14 @@ class RevisionQueue:
         return True
 
     @classmethod
-    def snapshot(cls, path: Path, after: int) -> tuple[bool, dict[str, dict[str, Any]], dict[str, Any], list[RowMapping]]:
+    def snapshot(cls, path: Path, after: int) -> QueueSnapshot:
         if not cls.prepare_archive(path):
-            return (False, {name: {'slots': 1, 'active': 0, 'unfinished': 0} for name in LANES},
-                    dict(waiting=0, claimed=0, completed=0, context=0, failed=0), [])
+            return QueueSnapshot(False, {name: {'slots': 1, 'active': 0, 'unfinished': 0} for name in LANES},
+                                 dict(waiting=0, claimed=0, completed=0, context=0, failed=0), [], None)
         with read_archive(path) as db:
             paused = _queue_paused(db)
             lanes = _queue_lanes(db)
-            rows = db.exec_driver_sql(f"""
-                SELECT * FROM ({ROUTED}) q WHERE ordinal > %s ORDER BY ordinal LIMIT 51
-            """, (after,)).mappings().all()
+            rows = _queue_page(db, after, 51)
             stats = dict(db.exec_driver_sql(f"""
                 SELECT count(*) FILTER (WHERE delivery!='running') AS waiting,
                        count(*) FILTER (WHERE delivery='running') AS claimed
@@ -200,7 +229,10 @@ class RevisionQueue:
                 FROM runtime_decisions JOIN revisions USING (revision)
                 WHERE runtime_done AND (result::json ->> 'at')::timestamptz >= now() - interval '24 hours'
             """).mappings().one())
-        return paused, lanes, stats, list(rows)
+        items = [row | {'publication': json.loads(row['publication']),
+                        'result': json.loads(row['result']) if row['result'] else {}}
+                 for row in rows[:50]]
+        return QueueSnapshot(paused, lanes, stats, items, rows[49]['ordinal'] if len(rows) > 50 else None)
 
     def set_slots(self, lane: str, slots: int) -> None:
         if lane not in LANES:

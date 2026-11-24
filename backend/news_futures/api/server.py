@@ -23,7 +23,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from uvicorn import Config, Server
 
-from news_futures.llm_clients.quota import QUOTA_PATH, OpenRouterQuota, request_counts
+from news_futures.common.paths import QUOTA_PATH
+from news_futures.llm_clients.quota import OpenRouterQuota, request_counts
 from news_futures.storage.delivery import LANES, RevisionQueue
 from news_futures.storage.publications import Archive
 from news_futures.api.news import (
@@ -233,17 +234,18 @@ def create_app(operator: Operator, host: str) -> FastAPI:
     def queue(after: int = 0) -> JSONResponse:
         with read_errors():
             quota = request_counts()
-            paused, lanes, stats, rows = RevisionQueue.snapshot(worker.directory / 'publications', after)
+            snapshot = RevisionQueue.snapshot(worker.directory / 'publications', after)
             items = []
-            for row in rows[:50]:
-                publication = json.loads(row['publication'])
-                result = json.loads(row['result']) if row['result'] else {}
+            for row in snapshot.items:
+                publication = row['publication']
+                result = row['result']
                 items.append(fields(publication, 'source', 'text', 'published_at', 'url') | {
                     'started_at': result.get('processing_started_at') or result.get('at'),
                     'revision': row['revision'], 'processing': row['delivery'] == 'running',
                     'lane': row['target'], 'delivery': row['delivery'],
                 })
-            return JSONResponse(visible({'paused': paused, 'lanes': lanes, 'stats': stats, 'quota': quota, 'items': items, 'next': rows[49]['ordinal'] if len(rows) > 50 else None}))
+            return JSONResponse(visible({'paused': snapshot.paused, 'lanes': snapshot.lanes, 'stats': snapshot.stats,
+                                         'quota': quota, 'items': items, 'next': snapshot.next}))
 
     @reads.get('/testing')
     def testing() -> JSONResponse:

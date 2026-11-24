@@ -274,7 +274,8 @@ class RuntimeAcceptance(RiskFixture):
             return endpoint.model(RoleSettings(model=kwargs['model']))
 
         from news_futures.delivery import revision_task
-        from news_futures.llm_clients.quota import QUOTA_PATH, OpenRouterQuota
+        from news_futures.common.paths import QUOTA_PATH
+        from news_futures.llm_clients.quota import OpenRouterQuota
 
         OpenRouterQuota(QUOTA_PATH, Event())
         with (patch('news_futures.delivery.revision_task.apply_async',
@@ -368,7 +369,7 @@ class RuntimeAcceptance(RiskFixture):
             revision_task.run(profile.model_dump_json(), 'recovery', *msg)
             revision_task.run(profile.model_dump_json(), 'recovery', *msg)
             self.assertEqual(self.broker.calls, ['enter', 'sl', 'tp'])
-            self.assertFalse(archive.pending_revisions())
+            self.assertFalse(RevisionQueue(archive).pending_revisions())
 
     @unittest.skipUnless(os.environ.get('TRADER_TEST_AMQP'), 'requires an isolated RabbitMQ broker')
     def test_celery_resumes_manual_analysis_after_quota_change(self) -> None:

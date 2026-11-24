@@ -7,11 +7,9 @@ from threading import Event
 
 import httpx
 
-from news_futures.common.paths import PACKAGE
+from news_futures.common.paths import QUOTA_PATH
+from news_futures.storage.delivery import RevisionQueue
 from news_futures.storage.database import connect, has_table, initialize, lock_writes, schema_name, transaction
-
-
-QUOTA_PATH = PACKAGE.parents[1] / '.local' / 'openrouter-quota'
 
 
 DEFAULT_LIMITS = {'minute_limit': 20, 'history_minute': 10, 'fresh_day': 400, 'history_day': 600}
@@ -102,20 +100,11 @@ class OpenRouterQuota:
             if limits['provider_reset'] and limits['provider_reset'] > now:
                 until = max(until, limits['provider_reset'])
                 daily = daily or bool(limits['daily_reset'])
-            if self.archive and history and until == now:
-                waiting = db.exec_driver_sql(f"""
-                    SELECT EXISTS (SELECT 1 FROM {self.archive}.revisions LEFT JOIN {self.archive}.runtime_decisions USING (revision)
-                        CROSS JOIN {self.archive}.queue_controls
-                        WHERE lane='fresh' AND quota_version IS NOT NULL AND NOT runtime_done AND status!='removed'
-                        AND coalesce((result::json->>'deadline_at')::timestamptz,
-                                     (publication::json->>'received_at')::timestamptz + timeout_seconds * interval '1 second') > now()
-                        AND fresh>0 AND NOT EXISTS (SELECT 1 FROM {self.archive}.queue_pause))
-                """).scalar_one()
-                if waiting:
-                    until = now + timedelta(seconds=1)
+            if self.archive and history and until == now and RevisionQueue.fresh_waiting(db, self.archive):
+                until = now + timedelta(seconds=1)
             if self.revision:
-                db.exec_driver_sql(f'UPDATE {self.archive}.revisions SET quota_version=%s WHERE revision=%s',
-                                   (limits['version'] if until > now else None, self.revision))
+                assert self.archive is not None
+                RevisionQueue.mark_quota_wait(db, self.archive, self.revision, limits['version'] if until > now else None)
             if until > now:
                 blocked = QuotaWait(until, limits['version'], daily)
             else:

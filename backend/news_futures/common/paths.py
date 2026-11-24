@@ -13,6 +13,7 @@ EVENT_SETTINGS = PACKAGE / 'defaults/event-model.json'
 DECISIONS_SETTINGS = PACKAGE / 'defaults/decisions-model.json'
 GROQ_SETTINGS = PACKAGE / 'defaults/groq-models.json'
 FUTURES_CATEGORIES = PACKAGE / 'defaults/futures-categories.json'
+QUOTA_PATH = PACKAGE.parents[1] / '.local' / 'openrouter-quota'
 
 
 def persistent_path(path: Path) -> str:
