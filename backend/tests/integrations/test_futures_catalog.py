@@ -1,11 +1,16 @@
+from datetime import timedelta
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import httpx
 
-from news_futures.brokers.futures_catalog import CategorySettings, fetch_catalog, group_futures, save_catalog
+from news_futures.brokers.futures_catalog import CategorySettings, FuturesCatalogClient, group_futures, save_catalog
+from news_futures.cli import main
 from news_futures.common.paths import FUTURES_CATEGORIES
+from news_futures.dataflows.publications import utc_now
 from news_futures.brokers.tbank import SANDBOX_REST, restrict_to_reads
 
 
@@ -40,7 +45,7 @@ class FuturesCatalogTest(unittest.TestCase):
             return httpx.Response(200, json={'instruments': listings[method]})
 
         with httpx.Client(transport=httpx.MockTransport(respond), event_hooks={'request': [restrict_to_reads]}) as client:
-            catalog = fetch_catalog(client)
+            catalog = FuturesCatalogClient(client).fetch()
         self.assertEqual(requests, ['Futures', 'Shares'])
         assets = {group['name']: group for group in catalog['assets']}
         self.assertEqual([item['ticker'] for item in assets['SBER']['contracts']], ['SRZ6'])
@@ -54,8 +59,14 @@ class FuturesCatalogTest(unittest.TestCase):
 
         with TemporaryDirectory() as temporary:
             output = Path(temporary) / 'catalog'
-            summary = save_catalog(output, catalog)
-            self.assertEqual(summary, {'assets': 6, 'contracts': 6, 'api_trade_available': 6})
+            with (patch('news_futures.brokers.tbank.sandbox_client', return_value=httpx.Client(
+                    transport=httpx.MockTransport(respond), event_hooks={'request': [restrict_to_reads]})),
+                  patch('sys.argv', ['news_futures', 'futures-catalog', str(output)]),
+                  patch('builtins.print') as printed):
+                self.assertEqual(main(), 0)
+            summary = json.loads(printed.call_args.args[0])
+            self.assertEqual(summary, {'assets': 6, 'contracts': 6, 'api_trade_available': 6,
+                                       'report': str(output / 'groups.md')})
             self.assertNotIn('SRU6', (output / 'catalog.json').read_text(encoding='utf-8'))
             report = (output / 'groups.md').read_text(encoding='utf-8')
             self.assertIn('| SBER | `SRZ6` | 1 |', report)
@@ -69,3 +80,37 @@ class FuturesCatalogTest(unittest.TestCase):
             self.assertEqual(sorted(path.name for path in output.iterdir()), ['catalog.json', 'groups.md'])
         with self.assertRaisesRegex(ValueError, 'invalid_future_identity'):
             group_futures(futures + futures[:1], shares, settings)
+
+    def test_active_keeps_contracts_when_one_price_batch_fails(self) -> None:
+        today = utc_now()
+        contracts = [
+            {'uid': str(index), 'ticker': f'F{index:03d}', 'api_trade_available': True,
+             'last_trade': (today + timedelta(days=1)).isoformat()}
+            for index in range(101)
+        ]
+        catalog = {'assets': [{'name': 'Asset', 'contracts': contracts}]}
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            ids = json.loads(request.content)['instrumentId']
+            if request.url.path.endswith('/GetTradingStatuses'):
+                self.assertLessEqual(len(ids), 100)
+                return httpx.Response(200, json={'tradingStatuses': [
+                    {'instrumentUid': uid, 'apiTradeAvailableFlag': uid != '2', 'limitOrderAvailableFlag': uid != '3'}
+                    for uid in ids
+                ]})
+            self.assertTrue(request.url.path.endswith('/GetLastPrices'))
+            self.assertFalse({'2', '3'}.intersection(ids))
+            if '100' in ids:
+                self.assertEqual(ids, ['100'])
+                return httpx.Response(503)
+            return httpx.Response(200, json={'lastPrices': [
+                {'instrumentUid': '0', 'price': {'units': '123', 'nano': 456789123}, 'time': today.isoformat()},
+            ]})
+
+        with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+            items = FuturesCatalogClient(client).active(catalog)
+        self.assertEqual([row['uid'] for row in items], ['0', '1', *map(str, range(4, 101))])
+        self.assertEqual(items[0]['price'], '123.456789123')
+        self.assertEqual(items[0]['quote_at'], today.isoformat())
+        self.assertNotIn('price', items[1])
+        self.assertNotIn('price', items[-1])

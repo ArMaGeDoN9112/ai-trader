@@ -139,7 +139,7 @@ class RuntimeAcceptance(RiskFixture):
                                        'last_trade': (self.started_at + timedelta(days=1)).isoformat()}]}
                        for company, uid in (('sber', self.contract_id), ('vtb', 'vtb-future'))],
         }
-        self.fetch_futures = self.enterContext(patch('news_futures.startup.fetch_catalog',
+        self.fetch_futures = self.enterContext(patch('news_futures.startup.FuturesCatalogClient.fetch',
                                                    return_value=self.futures_snapshot))
         save_catalog(self.root / 'futures-catalog', self.futures_snapshot)
         self.enterContext(patch('news_futures.startup.TBankReader', return_value=self.broker))

@@ -30,12 +30,12 @@ def sandbox_diagnostics(args: Namespace) -> int:
 
 def futures_catalog(args: Namespace) -> int:
     import httpx
-    from news_futures.brokers.futures_catalog import fetch_catalog, save_catalog
+    from news_futures.brokers.futures_catalog import FuturesCatalogClient, save_catalog
     from news_futures.brokers.tbank import sandbox_client
 
     try:
         with sandbox_client(args.ca_file, read_only=True) as client:
-            catalog = fetch_catalog(client, args.config)
+            catalog = FuturesCatalogClient(client).fetch(args.config)
     except CredentialsError:
         raise
     except (httpx.HTTPError, KeyError, TypeError, ValueError):

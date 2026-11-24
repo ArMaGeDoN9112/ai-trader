@@ -21,7 +21,7 @@ from news_futures.llm_clients.decisions import choices
 from news_futures.storage.locks import exclusive_operation
 from news_futures.storage.migrate import require_migration
 from news_futures.storage.runtime import PostgresRuntimeStorage
-from news_futures.brokers.futures_catalog import fetch_catalog, save_catalog
+from news_futures.brokers.futures_catalog import FuturesCatalogClient, save_catalog
 from news_futures.brokers.tbank import TBankReader, TBankSandbox, limit_broker_read, sandbox_client
 from news_futures.dataflows.telegram import configured_channels, default_session, run_telegram, session_path
 from news_futures.config import RuntimeSettings, cycle_inputs, groq_models, load_settings
@@ -171,10 +171,10 @@ class RuntimeSession:
                 print(json.dumps({'broker_monitor_error': error_code(error)}), flush=True)
             await asyncio.sleep(min(1, interval) if self.on_controls is not None else interval)
 
-    def _refresh_catalog(self, client: httpx.Client) -> None:
+    def _refresh_catalog(self, catalog: FuturesCatalogClient) -> None:
         settings = self.settings
         try:
-            save_catalog(settings.futures_catalog.parent, fetch_catalog(client, settings.futures_categories))
+            save_catalog(settings.futures_catalog.parent, catalog.fetch(settings.futures_categories))
         except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError) as error:
             print(json.dumps({'futures_catalog_error': error_code(error)}), flush=True)
 
@@ -218,7 +218,7 @@ class RuntimeSession:
                 await self._in_worker(runtime.refresh)
             await self._in_worker(dispatch)
 
-        refresh_catalog = partial(self._refresh_catalog, client)
+        refresh_catalog = partial(self._refresh_catalog, FuturesCatalogClient(client))
         background_tasks: list[asyncio.Task[None]] = []
         try:
             await self._in_worker(runtime.refresh)

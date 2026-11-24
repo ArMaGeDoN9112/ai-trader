@@ -34,7 +34,7 @@ from news_futures.api.redaction import visible
 from news_futures.api.settings import Preferences
 from news_futures.api.supervisor import Worker
 from news_futures.api.trades import trades_view
-from news_futures.brokers.futures_catalog import active_futures
+from news_futures.brokers.futures_catalog import FuturesCatalogClient
 from news_futures.brokers.tbank import TBankReader, limit_broker_read, sandbox_client
 from news_futures.common.errors import CredentialsError, RuntimeErrorInfo
 from news_futures.credentials import load_token
@@ -109,7 +109,7 @@ class Operator:
             if not catalog:
                 return {'checked_at': None, 'tickers': []}
             with sandbox_client(self.ca_file, read_only=True) as client:
-                tickers = active_futures(client, catalog)
+                tickers = FuturesCatalogClient(client).active(catalog)
             self.market_cache = {'checked_at': utc_now().isoformat(), 'tickers': [
                 fields(item, 'uid', 'ticker', 'asset', 'expiration', 'price', 'quote_at') | {
                     'company_id': self.share_companies.get(item['share_id']),

@@ -110,55 +110,60 @@ def group_futures(futures: list[dict[str, Any]], shares: list[dict[str, Any]],
     return sorted(groups.values(), key=lambda group: (group['name'].casefold(), group['id']))
 
 
-def fetch_catalog(client: httpx.Client, config: Path = FUTURES_CATEGORIES) -> dict[str, Any]:
-    settings = CategorySettings.model_validate_json(config.read_bytes())
-    listings = []
-    for method in ('Futures', 'Shares'):
-        response = client.post(f'{SANDBOX_REST}InstrumentsService/{method}',
-                               json={'instrumentStatus': 'INSTRUMENT_STATUS_ALL'})
-        response.raise_for_status()
-        payload = response.json()
-        if not isinstance(payload, dict):
-            raise ValueError('invalid_broker_catalog')
-        listings.append(rows(payload, 'instruments'))
-    return {'fetched_at': utc_now().isoformat(), 'source': 't-invest-sandbox',
-            'categories': settings.categories, 'assets': group_futures(listings[0], listings[1], settings)}
+class FuturesCatalogClient:
+    def __init__(self, client: httpx.Client) -> None:
+        self._client = client
 
+    def fetch(self, config: Path = FUTURES_CATEGORIES) -> dict[str, Any]:
+        settings = CategorySettings.model_validate_json(config.read_bytes())
+        listings = []
+        for method in ('Futures', 'Shares'):
+            response = self._client.post(
+                f'{SANDBOX_REST}InstrumentsService/{method}',
+                json={'instrumentStatus': 'INSTRUMENT_STATUS_ALL'},
+            )
+            response.raise_for_status()
+            payload = response.json()
+            if not isinstance(payload, dict):
+                raise ValueError('invalid_broker_catalog')
+            listings.append(rows(payload, 'instruments'))
+        return {'fetched_at': utc_now().isoformat(), 'source': 't-invest-sandbox',
+                'categories': settings.categories, 'assets': group_futures(listings[0], listings[1], settings)}
 
-def active_futures(client: httpx.Client, catalog: dict[str, Any]) -> list[dict[str, Any]]:
-    contracts = listed_futures(catalog)
+    def active(self, catalog: dict[str, Any]) -> list[dict[str, Any]]:
+        contracts = listed_futures(catalog)
 
-    def read(method: str, field: str, ids: list[str]) -> list[dict[str, Any]]:
-        response = client.post(f'{SANDBOX_REST}MarketDataService/{method}', json={'instrumentId': ids})
-        response.raise_for_status()
-        return rows(response.json(), field)
+        def read(method: str, field: str, ids: list[str]) -> list[dict[str, Any]]:
+            response = self._client.post(f'{SANDBOX_REST}MarketDataService/{method}', json={'instrumentId': ids})
+            response.raise_for_status()
+            return rows(response.json(), field)
 
-    def batch(ids: list[str]) -> list[dict[str, Any]]:
-        requested = set(ids)
-        active = {
-            uid for status in read('GetTradingStatuses', 'tradingStatuses', ids)
-            if (uid := status['instrumentUid']) in requested and status.get('apiTradeAvailableFlag') is True
-            and any(status.get(flag) is True for flag in
-                    ('limitOrderAvailableFlag', 'marketOrderAvailableFlag', 'bestpriceOrderAvailableFlag'))
-        }
-        if not active:
-            return []
-        try:
-            quotes = read('GetLastPrices', 'lastPrices', sorted(active))
-        except (httpx.HTTPError, KeyError, ValueError, TypeError):
-            quotes = []
-        prices = {}
-        for row in quotes:
+        def batch(ids: list[str]) -> list[dict[str, Any]]:
+            requested = set(ids)
+            active = {
+                uid for status in read('GetTradingStatuses', 'tradingStatuses', ids)
+                if (uid := status['instrumentUid']) in requested and status.get('apiTradeAvailableFlag') is True
+                and any(status.get(flag) is True for flag in
+                        ('limitOrderAvailableFlag', 'marketOrderAvailableFlag', 'bestpriceOrderAvailableFlag'))
+            }
+            if not active:
+                return []
             try:
-                prices[row['instrumentUid']] = {'price': str(amount(row['price'])), 'quote_at': row['time']}
-            except (KeyError, ValueError, TypeError):
-                continue
-        return [contracts[uid] | prices.get(uid, {}) for uid in sorted(active)]
+                quotes = read('GetLastPrices', 'lastPrices', sorted(active))
+            except (httpx.HTTPError, KeyError, ValueError, TypeError):
+                quotes = []
+            prices = {}
+            for row in quotes:
+                try:
+                    prices[row['instrumentUid']] = {'price': str(amount(row['price'])), 'quote_at': row['time']}
+                except (KeyError, ValueError, TypeError):
+                    continue
+            return [contracts[uid] | prices.get(uid, {}) for uid in sorted(active)]
 
-    ids = list(contracts)
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        batches = pool.map(batch, (ids[start:start + 100] for start in range(0, len(ids), 100)))
-        return sorted((item for group in batches for item in group), key=lambda item: (item['ticker'], item['uid']))
+        ids = list(contracts)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            batches = pool.map(batch, (ids[start:start + 100] for start in range(0, len(ids), 100)))
+            return sorted((item for group in batches for item in group), key=lambda item: (item['ticker'], item['uid']))
 
 
 def save_catalog(directory: Path, catalog: dict[str, Any]) -> dict[str, int]:
