@@ -824,7 +824,8 @@ class RuntimeAcceptance(RiskFixture):
 
         archive = Archive(self.publications_db)
         with (closing(archive.db),
-              patch('news_futures.runtime.analyze_news', side_effect=analyze)):
+              patch('news_futures.runtime.RevisionWorkflow', side_effect=lambda *args, **kwargs: SimpleNamespace(
+                  run=lambda: analyze(*args, **kwargs)))):
             archive.initialize_runtime()
             archive.save_batch(first.source, 1, [first, second, third])
             first_result = {'revision': first.revision_key(), 'mode': 'observation', 'inputs_saved': False}

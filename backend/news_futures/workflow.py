@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.runnables import RunnableConfig, RunnableLambda
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
 from pydantic import TypeAdapter
@@ -67,52 +68,68 @@ class NewsState(TypedDict, total=False):
     decided_at: str
 
 
-def analyze_news(
-    settings: RuntimeSettings, directory: Path, publication: dict[str, Any], revision: str, *,
-    contracts: dict[str, str], read_market: ReadMarket, read_candles: ReadCandles,
-    read_comparison: ReadComparison, deadline: datetime,
-    current_position: Callable[[], OpenPosition | None],
-    stop: Event, models: AnalysisModels, storage: RuntimeStorage, context_only: bool = False,
-) -> NewsState:
-    testing_revision = revision if publication['source'] == TEST_SOURCE else None
-    routing = DecisionsSettings.model_validate_json((directory / 'decisions.json').read_bytes())
+class RevisionWorkflow:
+    def __init__(
+        self,
+        settings: RuntimeSettings, directory: Path, publication: dict[str, Any], revision: str, *,
+        contracts: dict[str, str], read_market: ReadMarket, read_candles: ReadCandles,
+        read_comparison: ReadComparison, deadline: datetime,
+        current_position: Callable[[], OpenPosition | None],
+        stop: Event, models: AnalysisModels, storage: RuntimeStorage, context_only: bool = False,
+    ) -> None:
+        self.settings = settings
+        self.directory = directory
+        self.publication = publication
+        self.revision = revision
+        self.contracts = contracts
+        self.read_market = read_market
+        self.read_candles = read_candles
+        self.read_comparison = read_comparison
+        self.deadline = deadline
+        self.current_position = current_position
+        self.stop = stop
+        self.models = models
+        self.storage = storage
+        self.context_only = context_only
+        self.testing_revision = revision if publication['source'] == TEST_SOURCE else None
+        self.routing = DecisionsSettings.model_validate_json((directory / 'decisions.json').read_bytes())
 
-    def remaining() -> float:
-        if stop.is_set():
+    def _remaining(self) -> float:
+        if self.stop.is_set():
             raise Shutdown
-        seconds = (deadline - utc_now()).total_seconds()
+        seconds = (self.deadline - utc_now()).total_seconds()
         if seconds <= 0:
             raise SignalExpired
         return seconds
 
     @contextmanager
-    def decisions() -> Iterator[Choose]:
-        remaining()
-        with models.decisions(transport=routing.transport, aggregator=routing.aggregator) as choose:
+    def _decisions(self) -> Iterator[Choose]:
+        self._remaining()
+        with self.models.decisions(transport=self.routing.transport, aggregator=self.routing.aggregator) as choose:
             def bounded(model: str, questions: dict[str, Any], state: dict[str, Any], keys: dict[str, str], *,
                         timeout: float) -> BatchDecision:
-                result = choose(model, questions, state, keys, timeout=min(timeout, remaining()))
-                remaining()
+                result = choose(model, questions, state, keys, timeout=min(timeout, self._remaining()))
+                self._remaining()
                 return result
             yield bounded
 
-    def chat(role: RoleSettings) -> BaseChatModel:
-        budget_ms = max(1, int(remaining() * 1000))
-        return models.chat(role.model_copy(update={'timeout_ms': min(role.timeout_ms, budget_ms)}))
+    def _chat(self, role: RoleSettings) -> BaseChatModel:
+        budget_ms = max(1, int(self._remaining() * 1000))
+        return self.models.chat(role.model_copy(update={'timeout_ms': min(role.timeout_ms, budget_ms)}))
 
-    def check_current(decision_id: int, archive: PublicationStore, events: EventStore) -> str | None:
-        latest = archive.latest_revision(publication['id'])
-        if latest is None or latest['revision'] != revision:
+    def _check_current(self, decision_id: int, archive: PublicationStore, events: EventStore) -> str | None:
+        latest = archive.latest_revision(self.publication['id'])
+        if latest is None or latest['revision'] != self.revision:
             return 'publication_revision_superseded'
-        if current_position():
+        if self.current_position():
             return 'position_already_open'
-        if events.current_decision_id(revision) != decision_id:
+        if events.current_decision_id(self.revision) != decision_id:
             return 'event_decision_superseded'
         return None
 
-    def observe(uid: str, timeout: float, current: Callable[[], str | None]) -> MarketReading:
+    def _observe(self, uid: str, timeout: float, current: Callable[[], str | None]) -> MarketReading:
         def capture() -> MarketReading:
-            return read_market(uid, min(timeout, remaining()))
+            return self.read_market(uid, min(timeout, self._remaining()))
 
         with ThreadPoolExecutor(max_workers=1) as pool:
             market = pool.submit(capture)
@@ -120,7 +137,7 @@ def analyze_news(
                 market.cancel()
                 raise Rejected(reason)
             reading = market.result()
-        remaining()
+        self._remaining()
         if reason := current():
             raise Rejected(reason)
         observation = reading.observation
@@ -129,15 +146,15 @@ def analyze_news(
                 or reading.snapshot.instruments[0].market != observation.market
                 or reading.snapshot.instruments[0].market_observation_id != observation.id):
             raise ValueError('market_observation_mismatch')
-        path = market_path(directory, observation.id)
+        path = market_path(self.directory, observation.id)
         path.parent.mkdir(exist_ok=True)
         replace_json(path, observation.model_dump(mode='json'))
         return reading
 
     @contextmanager
-    def routing_decisions() -> Iterator[Choose]:
-        with models.decisions(transport=routing.transport, aggregator=routing.aggregator) as choose:
-            cache = directory / 'routing-responses'
+    def _routing_decisions(self) -> Iterator[Choose]:
+        with self.models.decisions(transport=self.routing.transport, aggregator=self.routing.aggregator) as choose:
+            cache = self.directory / 'routing-responses'
             cache.mkdir(exist_ok=True)
             adapter = TypeAdapter(BatchDecision)
 
@@ -154,83 +171,83 @@ def analyze_news(
 
             yield saved_choice
 
-    def route(_: NewsState) -> NewsState:
-        route_dir = directory / 'route'
+    def _route(self, _: NewsState) -> NewsState:
+        route_dir = self.directory / 'route'
         if route_dir.exists():
-            move_artifact(route_dir, directory / f'route-interrupted-{uuid4().hex}')
-        position = current_position()
-        routed = route_publication(routing, directory / 'publication.json',
-                                   directory / 'catalog.json', route_dir,
-                                   decisions=routing_decisions,
-                                   futures_catalog=directory / 'futures-catalog.json',
-                                   position_company=contracts.get(position.contract_id) if position else None)
+            move_artifact(route_dir, self.directory / f'route-interrupted-{uuid4().hex}')
+        position = self.current_position()
+        routed = route_publication(self.routing, self.directory / 'publication.json',
+                                   self.directory / 'catalog.json', route_dir,
+                                   decisions=self._routing_decisions,
+                                   futures_catalog=self.directory / 'futures-catalog.json',
+                                   position_company=self.contracts.get(position.contract_id) if position else None)
         if routed['status'] != 'completed':
             return {'status': 'failed', 'reason': routed['error'],
                     'stage': 'category' if routed['candidate_count'] is None else 'route'}
-        if routed['candidate_count'] == 0 and not context_only and utc_now() < deadline:
+        if routed['candidate_count'] == 0 and not self.context_only and utc_now() < self.deadline:
             return {'status': 'skipped', 'reason': 'no_category_candidates', 'stage': 'category'}
         return {'status': 'continue'}
 
-    def record_route(_: NewsState) -> NewsState:
-        with storage.events(testing_revision=testing_revision) as events:
-            event = match_route(events, directory / 'route')
-        replace_json(directory / 'event.json', event)
+    def _record_route(self, _: NewsState) -> NewsState:
+        with self.storage.events(testing_revision=self.testing_revision) as events:
+            event = match_route(events, self.directory / 'route')
+        replace_json(self.directory / 'event.json', event)
         affected = event['analysis_company_ids']
         result: NewsState = {'decision_id': event['decision_id'], 'affected': affected}
-        if context_only or utc_now() >= deadline:
+        if self.context_only or utc_now() >= self.deadline:
             return result | {'status': 'context_only', 'stage': 'event'}
         if event['kind'] == 'repeat':
             return result | {'status': 'skipped', 'reason': 'repeat', 'stage': 'event'}
         if not affected:
             return result | {'status': 'skipped', 'reason': 'no_company_link'}
-        if not set(affected).intersection(contracts.values()):
+        if not set(affected).intersection(self.contracts.values()):
             return result | {'status': 'skipped', 'reason': 'no_listed_futures'}
         return result
 
-    def prepare(state: NewsState) -> NewsState:
-        with storage.publications() as archive:
-            latest = archive.latest_revision(publication['id'])
-            if latest is None or latest['revision'] != revision:
+    def _prepare(self, state: NewsState) -> NewsState:
+        with self.storage.publications() as archive:
+            latest = archive.latest_revision(self.publication['id'])
+            if latest is None or latest['revision'] != self.revision:
                 return {'status': 'skipped', 'reason': 'publication_revision_superseded'}
-            if testing_revision is None and archive.historical_reprint(publication['text'], publication['published_at']):
+            if self.testing_revision is None and archive.historical_reprint(self.publication['text'], self.publication['published_at']):
                 return {'status': 'skipped', 'reason': 'historical_reprint'}
-        position = current_position()
+        position = self.current_position()
         if position:
             contract = position.contract_id
-            reason = ('position_already_open' if contracts.get(contract) in state['affected']
+            reason = ('position_already_open' if self.contracts.get(contract) in state['affected']
                       else 'account_position_limit')
             return {'status': 'skipped', 'reason': reason, 'held_contract_id': contract}
         return {}
 
-    def instrument(state: NewsState) -> NewsState:
+    def _instrument(self, state: NewsState) -> NewsState:
         if selected := state.get('selected_contract_id'):
-            return {} if selected in contracts else {'status': 'skipped', 'reason': 'no_suitable_contract'}
-        selection = select_contract(directory, publication['text'], {
-            uid: company for uid, company in contracts.items() if company in state['affected']
-        }, decisions)
+            return {} if selected in self.contracts else {'status': 'skipped', 'reason': 'no_suitable_contract'}
+        selection = select_contract(self.directory, self.publication['text'], {
+            uid: company for uid, company in self.contracts.items() if company in state['affected']
+        }, self._decisions)
         if selection['error']:
             return {'status': 'failed', 'reason': selection['error']}
         if selection['selected'] is None:
             return {'status': 'skipped', 'reason': 'no_suitable_contract'}
         return {'selected_contract_id': selection['selected']['contract_id']}
 
-    def agent(state: NewsState) -> NewsState:
-        event = EventEvidence.model_validate(news_record(json.loads((directory / 'event.json').read_bytes())))
+    def _agent(self, state: NewsState, checkpointer: BaseCheckpointSaver[str]) -> NewsState:
+        event = EventEvidence.model_validate(news_record(json.loads((self.directory / 'event.json').read_bytes())))
         uid = state['selected_contract_id']
-        with storage.events(testing_revision=testing_revision) as events, storage.publications() as archive:
+        with self.storage.events(testing_revision=self.testing_revision) as events, self.storage.publications() as archive:
             def current() -> str | None:
-                return check_current(event.decision_id, archive, events)
+                return self._check_current(event.decision_id, archive, events)
 
             def check_stop() -> None:
-                if stop.is_set():
+                if self.stop.is_set():
                     raise Shutdown
 
             outcome = run_analysis(
-                directory, revision, event, settings.account_id, {uid: contracts[uid]}, events,
-                lambda contract, timeout: observe(contract, timeout, current), current,
-                check_stop, checkpointer, settings.coordinator,
-                settings.agent_limits, chat, deadline=deadline, read_candles=read_candles, read_comparison=read_comparison,
-                received_at=datetime.fromisoformat(publication['received_at']),
+                self.directory, self.revision, event, self.settings.account_id, {uid: self.contracts[uid]}, events,
+                lambda contract, timeout: self._observe(contract, timeout, current), current,
+                check_stop, checkpointer, self.settings.coordinator,
+                self.settings.agent_limits, self._chat, deadline=self.deadline, read_candles=self.read_candles, read_comparison=self.read_comparison,
+                received_at=datetime.fromisoformat(self.publication['received_at']),
             )
             result: NewsState = {'status': outcome.status, 'reason': outcome.reason}
             if outcome.proposal is not None:
@@ -241,28 +258,28 @@ def analyze_news(
                 result['observation_id'] = outcome.observation_id
             return result
 
-    def audited(stage: str, node: Callable[[NewsState], NewsState]) -> RunnableLambda[NewsState, dict[str, Any]]:
+    def _audited(self, stage: str, node: Callable[[NewsState], NewsState]) -> RunnableLambda[NewsState, dict[str, Any]]:
         def note(record: dict[str, Any]) -> None:
             if stage not in ('route', 'instrument'):
                 try:
-                    replace_json(directory / f'{stage}-status.json', record)
+                    replace_json(self.directory / f'{stage}-status.json', record)
                 except OSError:
                     # Stage markers are supplementary to the checkpoint and the decision record.
                     pass
 
         def invoke(state: NewsState) -> dict[str, Any]:
-            if stop.is_set():
+            if self.stop.is_set():
                 raise Shutdown
             started = utc_now().isoformat()
             note({'at': started, 'status': 'processing'})
             try:
                 if stage != 'route':
-                    remaining()
+                    self._remaining()
                 updates = node(state)
-                if stop.is_set():
+                if self.stop.is_set():
                     raise Shutdown
                 completed = utc_now()
-                if stage != 'route' and completed >= deadline:
+                if stage != 'route' and completed >= self.deadline:
                     raise SignalExpired
                 if updates.get('proposal') is not None:
                     updates['decided_at'] = completed.isoformat()
@@ -271,9 +288,9 @@ def analyze_news(
             except SignalExpired:
                 updates = {'status': 'skipped', 'reason': 'signal_deadline'}
             except Exception as error:
-                if stop.is_set():
+                if self.stop.is_set():
                     raise Shutdown from error
-                if stage != 'route' and utc_now() >= deadline:
+                if stage != 'route' and utc_now() >= self.deadline:
                     updates = {'status': 'skipped', 'reason': 'signal_deadline'}
                 else:
                     updates = {'status': 'failed', 'reason': error_code(error)}
@@ -286,30 +303,31 @@ def analyze_news(
             return dict(updates)
         return RunnableLambda(invoke)
 
-    graph: StateGraph[NewsState, None, NewsState, NewsState] = StateGraph(NewsState)
-    graph.add_node('route', audited('route', route))
-    graph.add_node('event', audited('route', record_route))
-    graph.add_node('position', audited('position', prepare))
-    graph.add_node('instrument', audited('instrument', instrument))
-    graph.add_node('agent', audited('agent', agent))
-    graph.add_edge(START, 'route')
-    graph.add_conditional_edges('route', lambda state: 'event' if state['status'] == 'continue' else END)
-    graph.add_conditional_edges('event', lambda state: 'position' if state['status'] == 'continue' else END)
-    graph.add_conditional_edges('position', lambda state: 'instrument' if state['status'] == 'continue' else END)
-    graph.add_conditional_edges('instrument', lambda state: 'agent' if state['status'] == 'continue' else END)
-    graph.add_edge('agent', END)
-    with storage.checkpoints() as checkpointer:
-        config: RunnableConfig = {
-            'configurable': {'thread_id': f'{revision}:workflow:{TEAM_DIRECTORY}' + (':context' if context_only else '')},
-        }
-        with tracing_context(enabled=False):
-            compiled = graph.compile(checkpointer=checkpointer)
-            saved = compiled.get_state(config)
-            if saved.values.get('status') == 'failed' and saved.parent_config:
-                config = compiled.update_state(saved.parent_config, None, as_node='__copy__')
+    def run(self) -> NewsState:
+        with self.storage.checkpoints() as checkpointer:
+            graph: StateGraph[NewsState, None, NewsState, NewsState] = StateGraph(NewsState)
+            graph.add_node('route', self._audited('route', self._route))
+            graph.add_node('event', self._audited('route', self._record_route))
+            graph.add_node('position', self._audited('position', self._prepare))
+            graph.add_node('instrument', self._audited('instrument', self._instrument))
+            graph.add_node('agent', self._audited('agent', lambda state: self._agent(state, checkpointer)))
+            graph.add_edge(START, 'route')
+            graph.add_conditional_edges('route', lambda state: 'event' if state['status'] == 'continue' else END)
+            graph.add_conditional_edges('event', lambda state: 'position' if state['status'] == 'continue' else END)
+            graph.add_conditional_edges('position', lambda state: 'instrument' if state['status'] == 'continue' else END)
+            graph.add_conditional_edges('instrument', lambda state: 'agent' if state['status'] == 'continue' else END)
+            graph.add_edge('agent', END)
+            config: RunnableConfig = {
+                'configurable': {'thread_id': f'{self.revision}:workflow:{TEAM_DIRECTORY}' + (':context' if self.context_only else '')},
+            }
+            with tracing_context(enabled=False):
+                compiled = graph.compile(checkpointer=checkpointer)
                 saved = compiled.get_state(config)
-            if saved.created_at and not saved.next:
-                return cast(NewsState, saved.values)
-            return cast(NewsState, compiled.invoke(
-                None if saved.created_at else {'status': 'continue'}, config, durability='sync',
-            ))
+                if saved.values.get('status') == 'failed' and saved.parent_config:
+                    config = compiled.update_state(saved.parent_config, None, as_node='__copy__')
+                    saved = compiled.get_state(config)
+                if saved.created_at and not saved.next:
+                    return cast(NewsState, saved.values)
+                return cast(NewsState, compiled.invoke(
+                    None if saved.created_at else {'status': 'continue'}, config, durability='sync',
+                ))

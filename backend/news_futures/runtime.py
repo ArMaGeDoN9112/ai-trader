@@ -17,7 +17,7 @@ from news_futures.llm_clients.contracts import AnalysisModels
 from news_futures.storage.contracts import EventStore, RuntimePublications, RuntimeStorage
 from news_futures.trading.account import BrokerAccount
 from news_futures.trading.executor import SandboxExecutor
-from news_futures.workflow import analyze_news, signal_deadline
+from news_futures.workflow import RevisionWorkflow, signal_deadline
 from news_futures.common.artifacts import replace_json
 from news_futures.common.errors import error_code
 from news_futures.schemas.company import CompanyProposal, MinuteCandle, OpenPosition, SignalCandidate
@@ -220,11 +220,11 @@ class Runtime:
                     for key, instrument in references.items()
                 }
 
-        state = analyze_news(
+        state = RevisionWorkflow(
             previous, directory, publication, result['revision'], contracts=contracts, read_market=read_market,
             current_position=lambda: self.position, stop=self.stop, models=self.models, storage=self.storage,
             context_only=context_only, deadline=deadline, read_candles=read_candles, read_comparison=read_comparison,
-        )
+        ).run()
         result.update(stage=state['stage'], status=state['status'], reason=state.get('reason'))
         if 'decision_id' in state:
             result['decision_id'] = state['decision_id']
