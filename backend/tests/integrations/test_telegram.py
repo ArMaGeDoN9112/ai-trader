@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from news_futures.simulation import process_publication
+from news_futures.storage.delivery import RevisionQueue
 from news_futures.storage.publications import Archive
 from news_futures.dataflows.publications import utc_now
 from news_futures.dataflows.telegram import (
@@ -103,7 +104,7 @@ class CollectionTest(unittest.IsolatedAsyncioTestCase):
         self.archive.initialize_runtime()
         self.assertEqual([row['revision'] for row in self.archive.pending_revisions()],
                          [item.revision_key() for item in items[:3]])
-        self.archive.remove_pending(items[1].revision_key())
+        RevisionQueue(self.archive).cancel(items[1].revision_key())
         self.archive.save_result({'revision': items[0].revision_key(), 'status': 'context_only'})
         self.archive.initialize_runtime()
         self.assertEqual([row['revision'] for row in self.archive.pending_revisions()], [items[2].revision_key()])

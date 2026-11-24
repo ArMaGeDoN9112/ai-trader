@@ -33,10 +33,6 @@ WHERE NOT runtime_done AND revisions.status IN ('pending', 'context_only')
 """
 
 
-def queue_paused(db: Connection) -> bool:
-    return bool(db.exec_driver_sql('SELECT EXISTS (SELECT 1 FROM queue_pause)').scalar_one())
-
-
 def queue_rows(db: Connection, after: int = 0, limit: int = 51) -> list[dict[str, Any]]:
     rows = db.exec_driver_sql(f"""
         SELECT * FROM ({QUEUE_QUERY}) AS queue WHERE ordinal > %s ORDER BY ordinal LIMIT %s
@@ -262,37 +258,6 @@ class Archive:
 
     def pending_revisions(self, after: int = 0, limit: int = 51) -> list[dict[str, Any]]:
         return queue_rows(self.db, after, limit)
-
-    def claim(self, row: dict[str, Any], mode: str) -> dict[str, Any]:
-        publication = json.loads(row['publication'])
-        result = json.loads(row['result']) if row['result'] else {
-            'revision': row['revision'], 'mode': mode, 'publication_id': publication['id'],
-            'inputs_saved': False,
-        }
-        result.update(status='processing', at=utc_now().isoformat())
-        self.db.exec_driver_sql("""
-            INSERT INTO runtime_decisions(revision, result) VALUES (%s, %s)
-            ON CONFLICT (revision) DO UPDATE SET result = excluded.result
-        """, (row['revision'], json.dumps(result)))
-        return row | {'publication': publication, 'result': result}
-
-    def set_queue_paused(self, paused: bool) -> None:
-        with transaction(self.db):
-            self.lock_writes()
-            if paused:
-                self.db.exec_driver_sql('INSERT INTO queue_pause VALUES (1) ON CONFLICT DO NOTHING')
-            else:
-                self.db.exec_driver_sql('DELETE FROM queue_pause WHERE id = 1')
-
-    def remove_pending(self, revision: str) -> bool:
-        with transaction(self.db):
-            self.lock_writes()
-            return self.db.exec_driver_sql(f"""
-                UPDATE revisions SET status = 'removed' WHERE revision IN (
-                    SELECT revision FROM ({QUEUE_QUERY}) AS queue WHERE revision = %s
-                    AND delivery != 'running')
-                RETURNING revision
-            """, (revision,)).first() is not None
 
     def save_broker_status(self, status: dict[str, Any], last_confirmed: dict[str, Any] | None) -> None:
         with transaction(self.db):

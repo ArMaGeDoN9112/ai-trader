@@ -29,7 +29,7 @@ from news_futures.api.supervisor import Worker
 from news_futures.storage.database import connect as database_connect
 from news_futures.storage.database import transaction
 from news_futures.storage.events import EventArchive
-from news_futures.storage.delivery import claim_delivery, reserve_deliveries
+from news_futures.storage.delivery import RevisionQueue
 from news_futures.storage.locks import exclusive_operation
 from news_futures.config import RuntimeSettings
 from news_futures.common.artifacts import replace_json
@@ -313,8 +313,8 @@ class OperatorTest(unittest.TestCase):
         self.assertEqual(json.loads(body)['stats'], {'waiting': 2, 'claimed': 0, 'completed': 0, 'context': 0, 'failed': 0})
         with Archive(self.root / 'publications') as archive:
             with exclusive_operation(archive.path, 'panel-test'):
-                delivery, = reserve_deliveries(archive)
-                self.assertIsNotNone(claim_delivery(archive, *delivery, 'panel-test', 'observation'))
+                delivery, = RevisionQueue(archive).reserve()
+                self.assertIsNotNone(RevisionQueue(archive).claim(*delivery, 'panel-test', 'observation'))
         for revision, expected in zip(revisions, (409, 200)):
             self.assertEqual(self.request('POST', '/api/queue/remove', body={'revision': revision}, **headers)[0],
                              expected)
@@ -363,10 +363,10 @@ class OperatorTest(unittest.TestCase):
         self.assertTrue(json.loads(self.request('GET', '/api/queue', **headers)[1])['paused'])
         with Archive(self.root / 'publications') as archive:
             item = archive.enqueue_test('На паузе')
-            self.assertFalse(reserve_deliveries(archive))
+            self.assertFalse(RevisionQueue(archive).reserve())
         self.assertEqual(self.request('POST', url, body={'paused': False}, **headers)[0], 200)
         with Archive(self.root / 'publications') as archive:
-            message, = reserve_deliveries(archive)
+            message, = RevisionQueue(archive).reserve()
             self.assertEqual(message[:2], (item.revision_key(), 'history'))
 
     def test_source_status_expires_after_the_next_expected_poll_and_grace(self) -> None:
@@ -518,7 +518,7 @@ class OperatorTest(unittest.TestCase):
             active = archive.enqueue_test('В обработке').revision_key()
             archive.save_result({'revision': active, 'status': 'processing'})
             removed = archive.enqueue_test('Удалена из очереди').revision_key()
-            self.assertTrue(archive.remove_pending(removed))
+            self.assertTrue(RevisionQueue(archive).cancel(removed))
             with patch('news_futures.storage.publications.utc_now', return_value=utc_now() + timedelta(seconds=1)):
                 for index in range(49):
                     revision = archive.enqueue_test(f'Тестовый контекст {index}').revision_key()

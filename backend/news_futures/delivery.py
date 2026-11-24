@@ -1,5 +1,4 @@
 from datetime import datetime, timedelta
-import json
 import os
 from typing import Any
 
@@ -11,7 +10,7 @@ from news_futures.config import RuntimeSettings
 from news_futures.dataflows.publications import TEST_SOURCE, utc_now
 from news_futures.llm_clients.quota import QuotaWait
 from news_futures.startup import runtime_clients
-from news_futures.storage.delivery import LANES, claim_delivery, defer, reserve_deliveries, record_failure
+from news_futures.storage.delivery import LANES, RevisionQueue
 from news_futures.storage.locks import exclusive_operation
 from news_futures.storage.publications import Archive
 from news_futures.workflow import StageFailure
@@ -33,18 +32,18 @@ class RevisionConsumer(Task):  # type: ignore[misc]
             if not acquired:
                 return
             with Archive(settings.publications) as archive:
-                row = claim_delivery(archive, revision, lane, token, run_id, settings.mode)
+                queue = RevisionQueue(archive)
+                row = queue.claim(revision, lane, token, run_id, settings.mode)
                 if not row:
                     return
-                self._process_claimed(settings, archive, row, run_id, revision, lane)
+                self._process_claimed(settings, archive, queue, row, run_id, revision, lane)
 
-    def _process_claimed(self, settings: RuntimeSettings, archive: Archive, row: dict[str, Any],
+    def _process_claimed(self, settings: RuntimeSettings, archive: Archive, queue: RevisionQueue, row: dict[str, Any],
                          run_id: str, revision: str, lane: str) -> None:
         publication, result = row['publication'], row['result']
 
         def applied(**controls: Any) -> None:
-            archive.db.exec_driver_sql('UPDATE queue_controls SET applied=%s::jsonb',
-                                       (json.dumps(dict(run_id=run_id, controls=controls)),))
+            queue.record_controls(run_id, controls)
 
         try:
             with runtime_clients(settings, run_id=run_id, lane=lane,
@@ -53,7 +52,7 @@ class RevisionConsumer(Task):  # type: ignore[misc]
                     if runtime.broker and publication['source'] != TEST_SOURCE:
                         reconciliation = runtime.account.reconcile(events, runtime.broker)
                         if reconciliation and reconciliation['status'] == 'blocked':
-                            defer(archive, revision, utc_now() + timedelta(seconds=5), lane, 'reconcile')
+                            queue.defer(revision, utc_now() + timedelta(seconds=5), lane, 'reconcile')
                             return
                     if lane == 'fresh' or publication['source'] == TEST_SOURCE:
                         runtime.position, _ = runtime.account.position(events)
@@ -61,9 +60,9 @@ class RevisionConsumer(Task):  # type: ignore[misc]
         except QuotaWait as wait:
             now = utc_now()
             if lane == 'fresh' and (wait.daily or wait.until >= datetime.fromisoformat(result['deadline_at'])):
-                defer(archive, revision, now, 'history', 'ready')
+                queue.defer(revision, now, 'history', 'ready')
             else:
-                defer(archive, revision, wait.until, lane, 'quota', wait.version)
+                queue.defer(revision, wait.until, lane, 'quota', wait.version)
             return
         except Exception as error:
             result.update(status='failed', reason=error_code(error))
@@ -76,7 +75,7 @@ class RevisionConsumer(Task):  # type: ignore[misc]
                                     'InternalServerError', 'ConnectError', 'RemoteProtocolError', 'ReadError',
                                     'WriteError', 'ConnectionError', 'http_408', 'http_429', 'RateLimitError') or 'timeout' in reason.lower()
                          or reason.startswith('http_5'))
-            record_failure(archive, result, transient)
+            queue.record_failure(result, transient)
             return
         archive.save_result(result)
 
@@ -90,9 +89,9 @@ class RevisionProducer:
     def publish_pending(self) -> dict[str, Any] | None:
         settings = self._settings
         with Archive(settings.publications) as archive:
-            archive.db.exec_driver_sql('UPDATE queue_controls SET timeout_seconds=%s WHERE timeout_seconds!=%s',
-                                       (settings.signal_timeout_seconds, settings.signal_timeout_seconds))
-            messages = reserve_deliveries(archive)
+            queue = RevisionQueue(archive)
+            queue.set_timeout(settings.signal_timeout_seconds)
+            messages = queue.reserve()
             for index, (revision, lane, token) in enumerate(messages):
                 try:
                     self._task.apply_async(
@@ -100,13 +99,9 @@ class RevisionProducer:
                         queue=lane, retry=False, expires=30, confirm_timeout=3,
                     )
                 except Exception:
-                    archive.db.exec_driver_sql("""
-                        UPDATE revisions SET delivery='ready', available_at=now()
-                        WHERE delivery='sent' AND delivery_token=ANY(%s)
-                    """, ([pending_token for _, _, pending_token in messages[index:]],))
+                    queue.release_unpublished([pending_token for _, _, pending_token in messages[index:]])
                     raise
-            applied = archive.db.exec_driver_sql('SELECT applied FROM queue_controls').scalar_one()
-            return applied['controls'] if applied and applied['run_id'] == self._run_id else None
+            return queue.applied_controls(self._run_id)
 
 
 revision_task = RevisionConsumer()

@@ -23,10 +23,9 @@ from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from uvicorn import Config, Server
 
-from news_futures.storage.database import has_table, read_archive
 from news_futures.llm_clients.quota import QUOTA_PATH, OpenRouterQuota, request_counts
-from news_futures.storage.delivery import LANES, ROUTED, manual_retry, queue_lanes
-from news_futures.storage.publications import Archive, QUEUE_QUERY, queue_paused
+from news_futures.storage.delivery import LANES, RevisionQueue
+from news_futures.storage.publications import Archive
 from news_futures.api.news import (
     artifact, catalog_series, enqueue_test_news, fields, news_view, processing_history, testing_view, trace_view,
 )
@@ -227,21 +226,10 @@ def create_app(operator: Operator, host: str) -> FastAPI:
             raise HTTPException(404)
         return JSONResponse(value)
 
-    def prepare_queue_archive() -> bool:
-        path = worker.directory / 'publications'
-        with read_archive(path) as db:
-            if not has_table(db, 'revisions'):
-                return False
-            ready = has_table(db, 'queue_pause') and has_table(db, 'queue_controls')
-        if not ready:
-            with Archive(path) as archive:
-                archive.initialize_runtime()
-        return True
-
     @reads.get('/queue/history')
     def queue_history(before: int | None = None) -> JSONResponse:
         with read_errors():
-            value = (processing_history(worker.directory, operator.catalog, before) if prepare_queue_archive()
+            value = (processing_history(worker.directory, operator.catalog, before) if RevisionQueue.prepare_archive(worker.directory / 'publications')
                      else {'items': [], 'next': None})
             return JSONResponse(visible(value))
 
@@ -249,28 +237,7 @@ def create_app(operator: Operator, host: str) -> FastAPI:
     def queue(after: int = 0) -> JSONResponse:
         with read_errors():
             quota = request_counts()
-            if not prepare_queue_archive():
-                return JSONResponse({'items': [], 'next': None, 'paused': False, 'quota': quota,
-                                     'lanes': {name: {'slots': 1, 'active': 0, 'unfinished': 0} for name in LANES},
-                                     'stats': {'waiting': 0, 'claimed': 0, 'completed': 0, 'context': 0, 'failed': 0}})
-            with read_archive(worker.directory / 'publications') as db:
-                paused = queue_paused(db)
-                lanes = queue_lanes(db)
-                rows = db.exec_driver_sql(f"""
-                    SELECT * FROM ({ROUTED}) q WHERE ordinal > %s ORDER BY ordinal LIMIT 51
-                """, (after,)).mappings().all()
-                stats = dict(db.exec_driver_sql(f"""
-                    SELECT count(*) FILTER (WHERE delivery!='running') AS waiting,
-                           count(*) FILTER (WHERE delivery='running') AS claimed
-                    FROM ({QUEUE_QUERY}) AS queue
-                """).mappings().one())
-                stats.update(db.exec_driver_sql("""
-                    SELECT count(*) FILTER (WHERE result::json ->> 'status' != 'failed') AS completed,
-                           count(*) FILTER (WHERE result::json ->> 'status' = 'context_only') AS context,
-                           count(*) FILTER (WHERE result::json ->> 'status' = 'failed') AS failed
-                    FROM runtime_decisions JOIN revisions USING (revision)
-                    WHERE runtime_done AND (result::json ->> 'at')::timestamptz >= now() - interval '24 hours'
-                """).mappings().one())
+            paused, lanes, stats, rows = RevisionQueue.snapshot(worker.directory / 'publications', after)
             items = []
             for row in rows[:50]:
                 publication = json.loads(row['publication'])
@@ -357,7 +324,7 @@ def create_app(operator: Operator, host: str) -> FastAPI:
         def save() -> None:
             with Archive(worker.directory / 'publications') as archive:
                 archive.initialize_runtime()
-                archive.set_queue_paused(body['paused'])
+                RevisionQueue(archive).set_paused(body['paused'])
 
         with read_errors():
             await run_in_threadpool(save)
@@ -376,9 +343,7 @@ def create_app(operator: Operator, host: str) -> FastAPI:
         def save() -> None:
             with Archive(worker.directory / 'publications') as archive:
                 archive.initialize_runtime()
-                with archive.transaction():
-                    archive.lock_writes()
-                    archive.db.exec_driver_sql(f"UPDATE queue_controls SET {body['lane']}=%s", (body['slots'],))
+                RevisionQueue(archive).set_slots(body['lane'], body['slots'])
 
         with read_errors():
             await run_in_threadpool(save)
@@ -412,8 +377,8 @@ def create_app(operator: Operator, host: str) -> FastAPI:
             with Archive(worker.directory / 'publications') as archive:
                 archive.initialize_runtime()
                 if request.url.path.endswith('/retry'):
-                    return manual_retry(archive, body['revision'])
-                return archive.remove_pending(body['revision'])
+                    return RevisionQueue(archive).manual_retry(body['revision'])
+                return RevisionQueue(archive).cancel(body['revision'])
 
         with read_errors():
             removed = await run_in_threadpool(remove)

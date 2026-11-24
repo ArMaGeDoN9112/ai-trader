@@ -99,8 +99,8 @@ async def run_runtime(
         runtime, client = stack.enter_context(runtime_clients(settings, run_id=run_id,
                                                              on_controls=on_controls))
         from news_futures.delivery import RevisionProducer, revision_task
-        from news_futures.storage.delivery import ROUTED
-        from news_futures.storage.publications import Archive, queue_paused
+        from news_futures.storage.delivery import RevisionQueue
+        from news_futures.storage.publications import Archive
 
         producer = RevisionProducer(settings, run_id, revision_task)
         last_applied = None
@@ -115,18 +115,9 @@ async def run_runtime(
                 if not once:
                     return
                 with Archive(settings.publications) as store:
-                    remaining = store.db.exec_driver_sql(f"""
-                        SELECT EXISTS (SELECT 1 FROM ({ROUTED}) q CROSS JOIN queue_controls
-                            WHERE delivery='running' OR ((CASE target WHEN 'fresh' THEN fresh ELSE history END)>0
-                                AND (delivery='sent' OR available_at<=now())))
-                    """).scalar_one()
-                    if not remaining or queue_paused(store.db):
-                        runtime.failed = bool(store.db.exec_driver_sql("""
-                            SELECT 1 FROM runtime_decisions JOIN revisions USING (revision)
-                            WHERE runtime_done AND result::json->>'status'='failed'
-                              AND publication::json->>'source'!='manual:test' AND (result::json->>'at')::timestamptz >= %s
-                            LIMIT 1
-                        """, (started_at,)).scalar())
+                    queue = RevisionQueue(store)
+                    if not queue.has_dispatchable_work():
+                        runtime.failed = queue.has_failures_since(started_at)
                         return
                 runtime.stop.wait(0.2)
 

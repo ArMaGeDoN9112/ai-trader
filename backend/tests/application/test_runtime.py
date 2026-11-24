@@ -343,7 +343,7 @@ class RuntimeAcceptance(RiskFixture):
     def test_celery_redelivery_reconciles_interrupted_sandbox_entry(self) -> None:
         from news_futures.delivery import revision_task
         from news_futures.llm_clients.quota import OpenRouterQuota
-        from news_futures.storage.delivery import reserve_deliveries
+        from news_futures.storage.delivery import RevisionQueue
 
         self.sandbox()
         self.broker.crash_after_entry = True
@@ -356,7 +356,7 @@ class RuntimeAcceptance(RiskFixture):
         with (patch('news_futures.storage.delivery.QUOTA_PATH', quota),
               exclusive_operation(profile.publications, 'recovery'), Archive(profile.publications) as archive):
             archive.initialize_runtime()
-            msg, = reserve_deliveries(archive)
+            msg, = RevisionQueue(archive).reserve()
             revision_task.run(profile.model_dump_json(), 'recovery', *msg)
             revision_task.run(profile.model_dump_json(), 'recovery', *msg)
             self.assertEqual(self.broker.calls, ['enter'])
@@ -364,7 +364,7 @@ class RuntimeAcceptance(RiskFixture):
                 'SELECT runtime_done, attempts FROM revisions WHERE revision=%s', (msg[0],)).one()), (False, 0))
             self.broker.state = replace(self.broker.state, settled=True)
             archive.db.exec_driver_sql('UPDATE revisions SET available_at=now()')
-            msg, = reserve_deliveries(archive)
+            msg, = RevisionQueue(archive).reserve()
             revision_task.run(profile.model_dump_json(), 'recovery', *msg)
             revision_task.run(profile.model_dump_json(), 'recovery', *msg)
             self.assertEqual(self.broker.calls, ['enter', 'sl', 'tp'])
@@ -846,7 +846,7 @@ class RuntimeAcceptance(RiskFixture):
     def process_with(self, runtime: Runtime) -> None:
         from news_futures.delivery import revision_task
         from news_futures.llm_clients.quota import OpenRouterQuota
-        from news_futures.storage.delivery import reserve_deliveries
+        from news_futures.storage.delivery import RevisionQueue
 
         quota = self.root / 'quota'
         OpenRouterQuota(quota, Event())
@@ -854,7 +854,7 @@ class RuntimeAcceptance(RiskFixture):
         with (patch('news_futures.delivery.runtime_clients', side_effect=lambda *a, **kw: nullcontext((runtime, None))),
               patch('news_futures.storage.delivery.QUOTA_PATH', quota),
               exclusive_operation(settings.publications, 'test-run'), Archive(settings.publications) as archive):
-            while messages := reserve_deliveries(archive):
+            while messages := RevisionQueue(archive).reserve():
                 for msg in messages:
                     revision_task.run(settings.model_dump_json(), 'test-run', *msg)
 
