@@ -13,7 +13,7 @@ from news_futures.schemas.contracts import RoleSettings
 from news_futures.storage.events import EventArchive
 from news_futures.agents.events import correct_event, event_report, match_event
 from news_futures.llm_clients.decisions import choices
-from news_futures.agents.routing import route_publication
+from news_futures.agents.routing import DecisionsSettings, PublicationRouter
 from tests.support.routing import answer
 from tests.support.models import ScriptedEndpoint
 from tests.support.news import company_link
@@ -237,8 +237,9 @@ class EventsTest(unittest.TestCase):
             return httpx.Response(200, json={'id': 'route-test', 'model': 'parallel/decisions-fast-20261106',
                                              'answers': {'company_0': answer('direct')}})
 
-        trace = route_publication(config, source, catalog, route,
-                                  decisions=lambda: choices(httpx.MockTransport(respond), 'test-secret'))
+        router = PublicationRouter(DecisionsSettings.model_validate_json(config.read_bytes()),
+                                   lambda: choices(httpx.MockTransport(respond), 'test-secret'))
+        trace = router.route(source, catalog, route)
         self.assertEqual(trace['status'], 'completed')
 
         def cli(*args: str) -> subprocess.CompletedProcess[str]:

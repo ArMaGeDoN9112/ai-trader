@@ -19,7 +19,7 @@ from pydantic import TypeAdapter
 
 from news_futures.agents.decisions import news_record
 from news_futures.agents.events import match_route
-from news_futures.agents.routing import DecisionsSettings, route_publication, select_contract
+from news_futures.agents.routing import DecisionsSettings, PublicationRouter, select_contract
 from news_futures.agents.schemas import EventEvidence
 from news_futures.agents.analysis import AnalysisRun, TEAM_DIRECTORY
 from news_futures.common.artifact_paths import market_path
@@ -93,6 +93,7 @@ class RevisionWorkflow:
         self.context_only = context_only
         self.testing_revision = revision if publication['source'] == TEST_SOURCE else None
         self.routing = DecisionsSettings.model_validate_json((directory / 'decisions.json').read_bytes())
+        self.router = PublicationRouter(self.routing, self._routing_decisions)
 
     def _remaining(self) -> float:
         if self.stop.is_set():
@@ -176,11 +177,11 @@ class RevisionWorkflow:
         if route_dir.exists():
             move_artifact(route_dir, self.directory / f'route-interrupted-{uuid4().hex}')
         position = self.current_position()
-        routed = route_publication(self.routing, self.directory / 'publication.json',
-                                   self.directory / 'catalog.json', route_dir,
-                                   decisions=self._routing_decisions,
-                                   futures_catalog=self.directory / 'futures-catalog.json',
-                                   position_company=self.contracts.get(position.contract_id) if position else None)
+        routed = self.router.route(
+            self.directory / 'publication.json', self.directory / 'catalog.json', route_dir,
+            futures_catalog=self.directory / 'futures-catalog.json',
+            position_company=self.contracts.get(position.contract_id) if position else None,
+        )
         if routed['status'] != 'completed':
             return {'status': 'failed', 'reason': routed['error'],
                     'stage': 'category' if routed['candidate_count'] is None else 'route'}

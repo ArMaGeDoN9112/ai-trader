@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from news_futures.agents.events import match_route
-from news_futures.agents.routing import DecisionsSettings, route_publication
+from news_futures.agents.routing import DecisionsSettings, PublicationRouter
 from news_futures.common.artifacts import write_json
 from news_futures.common.paths import PACKAGE
 from news_futures.dataflows.publications import Publication, publication_digest
@@ -29,6 +29,7 @@ def compare(current: dict[str, Any], previous: dict[str, Any]) -> dict[str, Any]
 def run(args: Namespace) -> int:
     suite = json.loads((PACKAGE / 'defaults/news-benchmark.json').read_bytes())
     routing = DecisionsSettings.model_validate_json(args.config.read_bytes())
+    router = PublicationRouter(routing, partial(choices, transport=routing.transport, aggregator=routing.aggregator))
     directory: Path = args.directory
     directory.mkdir(parents=True, exist_ok=False)
     catalog = directory / 'catalog.json'
@@ -47,8 +48,7 @@ def run(args: Namespace) -> int:
             folder.mkdir()
             publication = Publication('benchmark', key, f'https://example.invalid/{key}', case['text'], at, at)
             write_json(folder / 'publication.json', publication.record())
-            trace = route_publication(routing, folder / 'publication.json', catalog, folder / 'route',
-                                      decisions=partial(choices, transport=routing.transport, aggregator=routing.aggregator))
+            trace = router.route(folder / 'publication.json', catalog, folder / 'route')
             event = match_route(events, folder / 'route', args.event_config, model_factory=chat_model) if trace['status'] == 'completed' else None
             companies = sorted(tickers[link['company_id']] for link in trace['links']) if event else None
             if event:

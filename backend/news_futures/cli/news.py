@@ -11,11 +11,11 @@ from news_futures.common.errors import CredentialsError
 def route(args: Namespace) -> int:
     try:
         from news_futures.llm_clients.decisions import choices
-        from news_futures.agents.routing import DecisionsSettings, route_publication
+        from news_futures.agents.routing import DecisionsSettings, PublicationRouter
         directory = args.directory or Path('.local/news-futures-05') / str(uuid4())
         routing = DecisionsSettings.model_validate_json(args.config.read_bytes())
-        trace = route_publication(routing, args.publication, args.catalog, directory,
-                                  decisions=partial(choices, transport=routing.transport, aggregator=routing.aggregator))
+        router = PublicationRouter(routing, partial(choices, transport=routing.transport, aggregator=routing.aggregator))
+        trace = router.route(args.publication, args.catalog, directory)
         print(json.dumps({
             'status': trace['status'], 'error': trace['error'],
             'trace_file': str((directory / 'trace.json').resolve()),

@@ -9,6 +9,7 @@ from typing import Any, Iterator
 from unittest import TestCase
 from unittest.mock import patch
 
+from news_futures.agents.routing import PublicationRouter
 from news_futures import benchmark
 from news_futures.common.paths import DECISIONS_SETTINGS, EVENT_SETTINGS
 from news_futures.latency import QuoteHistory, event_delay
@@ -62,7 +63,7 @@ class EvaluationTest(TestCase):
             yield Archive()
 
         with TemporaryDirectory() as tmp, patch.object(benchmark, 'EventArchive', archive), patch.object(
-            benchmark, 'route_publication', return_value={'links': [], 'status': 'completed', 'error': None}
+            PublicationRouter, 'route', return_value={'links': [], 'status': 'completed', 'error': None}
         ), patch.object(benchmark, 'match_route', return_value={'event_id': 'new', 'kind': 'unmatched',
                                                                 'assessment': None}), redirect_stdout(StringIO()):
             args = Namespace(config=DECISIONS_SETTINGS, event_config=EVENT_SETTINGS, directory=Path(tmp) / 'run',

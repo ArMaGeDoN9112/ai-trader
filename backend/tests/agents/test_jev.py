@@ -10,7 +10,7 @@ import httpx
 from news_futures.brokers.company_descriptions import refresh_company_descriptions
 from news_futures.brokers.tbank import SANDBOX_REST, restrict_to_reads
 from news_futures.llm_clients.decisions import choices
-from news_futures.agents.routing import route_publication
+from news_futures.agents.routing import DecisionsSettings, PublicationRouter
 from tests.support.routing import answer
 
 
@@ -95,9 +95,10 @@ class JevTests(unittest.TestCase):
                 return httpx.Response(200, json={'model': body['model'], 'id': 'decision', 'answers': answers,
                                                   'usage': {'input_tokens': 25, 'output_tokens': 5}})
 
-            trace = route_publication(config, publication, catalog, root / 'run',
-                                      decisions=lambda: choices(httpx.MockTransport(respond), 'secret'),
-                                      futures_catalog=futures, position_company='asset-3')
+            router = PublicationRouter(DecisionsSettings.model_validate_json(config.read_bytes()),
+                                       lambda: choices(httpx.MockTransport(respond), 'secret'))
+            trace = router.route(publication, catalog, root / 'run',
+                futures_catalog=futures, position_company='asset-3')
             self.assertEqual(len(requests), 2)
             self.assertEqual(trace['candidate_count'], 3)
             self.assertEqual(trace['links'], [])
@@ -108,9 +109,10 @@ class JevTests(unittest.TestCase):
             self.assertEqual(category['candidates'], ['asset-0', 'asset-2', 'asset-3'])
             self.assertEqual(category['usage'], {'input_tokens': 25, 'output_tokens': 5, 'cost': None})
 
-            failed = route_publication(config, publication, catalog, root / 'failed',
-                                       decisions=lambda: choices(httpx.MockTransport(lambda _: httpx.Response(502)), 'secret'),
-                                       futures_catalog=futures)
+            router = PublicationRouter(DecisionsSettings.model_validate_json(config.read_bytes()),
+                                       lambda: choices(httpx.MockTransport(lambda _: httpx.Response(502)), 'secret'))
+            failed = router.route(publication, catalog, root / 'failed',
+                futures_catalog=futures)
             self.assertEqual(failed['error'], 'http_502')
             self.assertEqual(failed['batches'], [])
             self.assertEqual(json.loads((root / 'failed' / 'category.json').read_bytes())['status'], 'failed')
@@ -140,12 +142,16 @@ class JevTests(unittest.TestCase):
                 })
 
             network = httpx.MockTransport(respond)
-            first = route_publication(config, publication, catalog, root / 'first', decisions=lambda: choices(network, 'secret'))
+            router = PublicationRouter(DecisionsSettings.model_validate_json(config.read_bytes()),
+                                       lambda: choices(network, 'secret'))
+            first = router.route(publication, catalog, root / 'first')
             self.assertEqual(requested_models, ['typesafe/jev-1.14'] * 3)
             self.assertEqual(requested_tickers, [f'T{i}' for i in range(5)])
             self.assertEqual([(link['company_id'], link['kind']) for link in first['links']],
                              [('asset-4', 'direct')])
-            second = route_publication(config, publication, catalog, root / 'second', decisions=lambda: choices(network, 'secret'))
+            router = PublicationRouter(DecisionsSettings.model_validate_json(config.read_bytes()),
+                                       lambda: choices(network, 'secret'))
+            second = router.route(publication, catalog, root / 'second')
             self.assertEqual(requested_models[3:], ['typesafe/jev-1.13'] * 3)
             self.assertNotEqual(first['settings_version'], second['settings_version'])
 
@@ -177,8 +183,9 @@ class JevTests(unittest.TestCase):
                             'usage': {'cost': 0.01, 'input_tokens': 'invalid'}, 'answers': answers,
                         })
 
-                    result = route_publication(config, publication, catalog, root / name,
-                                               decisions=lambda: choices(httpx.MockTransport(respond), 'fake secret'))
+                    router = PublicationRouter(DecisionsSettings.model_validate_json(config.read_bytes()),
+                                               lambda: choices(httpx.MockTransport(respond), 'fake secret'))
+                    result = router.route(publication, catalog, root / name)
                     self.assertEqual(result['error'], expected_error)
                     self.assertEqual(result['status'], 'failed' if expected_error else 'completed')
                     if name == 'uncertain':
@@ -204,8 +211,9 @@ class JevTests(unittest.TestCase):
                 ]})
 
             network = httpx.MockTransport(respond)
-            trace = route_publication(config, publication, catalog, root / 'run',
-                                      decisions=lambda: choices(network, 'test-key', transport='chat', aggregator='groq'))
+            router = PublicationRouter(DecisionsSettings.model_validate_json(config.read_bytes()),
+                                       lambda: choices(network, 'test-key', transport='chat', aggregator='groq'))
+            trace = router.route(publication, catalog, root / 'run')
             self.assertEqual(trace['status'], 'completed')
             self.assertEqual([len(batch['company_ids']) for batch in trace['batches']], [10, 10, 1])
 
@@ -224,8 +232,9 @@ class JevTests(unittest.TestCase):
                     'answers': {key: answer('direct') for key in json.loads(request.content)['questions']},
                 })
 
-            trace = route_publication(config, publication, catalog, root / 'run',
-                                      decisions=lambda: choices(httpx.MockTransport(respond), 'secret'))
+            router = PublicationRouter(DecisionsSettings.model_validate_json(config.read_bytes()),
+                                       lambda: choices(httpx.MockTransport(respond), 'secret'))
+            trace = router.route(publication, catalog, root / 'run')
             self.assertEqual(trace['status'], 'failed')
             self.assertIsNone(trace['links'])
             self.assertEqual(trace['cost_usd'], 0.02)
@@ -281,8 +290,9 @@ class JevTests(unittest.TestCase):
                     ], strict=True)),
                 })
 
-            trace = route_publication(config, publication, catalog, root / 'run',
-                                      decisions=lambda: choices(httpx.MockTransport(respond), 'test-key'))
+            router = PublicationRouter(DecisionsSettings.model_validate_json(config.read_bytes()),
+                                       lambda: choices(httpx.MockTransport(respond), 'test-key'))
+            trace = router.route(publication, catalog, root / 'run')
             self.assertEqual(trace['status'], 'completed')
             links = trace['links']
             self.assertEqual([(link['company_id'], link['kind']) for link in links],

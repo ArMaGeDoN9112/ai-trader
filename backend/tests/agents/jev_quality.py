@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 
 from news_futures.llm_clients.decisions import choices
-from news_futures.agents.routing import route_publication
+from news_futures.agents.routing import DecisionsSettings, PublicationRouter
 from news_futures.common.artifacts import write_json
 from news_futures.common.paths import DECISIONS_SETTINGS
 
@@ -40,12 +40,13 @@ def evaluate(directory: Path, config: Path) -> int:
             for ticker, name in COMPANIES.items()
         ],
     }}})
+    router = PublicationRouter(DecisionsSettings.model_validate_json(config.read_bytes()), choices)
     cases = {}
     totals: Counter[str] = Counter()
     for name, (text, labels) in CASES.items():
         publication = directory / f'{name}.json'
         write_json(publication, {'id': f'eval:{name}', 'url': f'https://example.invalid/{name}', 'text': text})
-        trace = route_publication(config, publication, catalog, directory / name, decisions=choices)
+        trace = router.route(publication, catalog, directory / name)
         expected = {f'eval-{ticker}': kind for ticker, kind in labels.items()}
         actual = ({link['company_id']: link['kind'] for link in trace['links']}
                   if trace['status'] == 'completed' else None)
