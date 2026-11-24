@@ -29,6 +29,8 @@ from news_futures.api.supervisor import Worker
 from news_futures.storage.database import connect as database_connect
 from news_futures.storage.database import transaction
 from news_futures.storage.events import EventArchive
+from news_futures.storage.delivery import claim_delivery, reserve_deliveries
+from news_futures.storage.locks import exclusive_operation
 from news_futures.config import RuntimeSettings
 from news_futures.common.artifacts import replace_json
 from news_futures.storage.publications import Archive
@@ -310,7 +312,9 @@ class OperatorTest(unittest.TestCase):
         self.assertEqual([row['revision'] for row in json.loads(body)['items']], revisions)
         self.assertEqual(json.loads(body)['stats'], {'waiting': 2, 'claimed': 0, 'completed': 0, 'context': 0, 'failed': 0})
         with Archive(self.root / 'publications') as archive:
-            archive.claim_next('observation')
+            with exclusive_operation(archive.path, 'panel-test'):
+                delivery, = reserve_deliveries(archive)
+                self.assertIsNotNone(claim_delivery(archive, *delivery, 'panel-test', 'observation'))
         for revision, expected in zip(revisions, (409, 200)):
             self.assertEqual(self.request('POST', '/api/queue/remove', body={'revision': revision}, **headers)[0],
                              expected)
@@ -322,6 +326,34 @@ class OperatorTest(unittest.TestCase):
         stats = json.loads(self.request('GET', '/api/queue?after=9999', **headers)[1])['stats']
         self.assertEqual(stats, {'waiting': 0, 'claimed': 0, 'completed': 1, 'context': 1, 'failed': 0})
 
+    def test_queue_controls_and_final_failure_retry(self) -> None:
+        from news_futures.llm_clients.quota import DEFAULT_LIMITS, request_counts
+
+        headers = {'Origin': self.origin, 'X-Operator-Session': self.session}
+        quota = self.root / 'quota'
+        self.enterContext(patch('news_futures.api.server.QUOTA_PATH', quota))
+        self.enterContext(patch('news_futures.api.server.request_counts', side_effect=lambda: request_counts(quota)))
+        def post(name: str, body: dict[str, Any]) -> int:
+            return self.request('POST', '/api/queue/' + name, body=body, **headers)[0]
+
+        self.assertEqual(post('slots', {'lane': 'history', 'slots': 0}), 200)
+        self.assertEqual(post('slots', {'lane': 'fresh', 'slots': 3}), 200)
+        self.assertEqual(post('slots', {'lane': 'fresh', 'slots': -1}), 400)
+        self.assertEqual(post('slots', {'lane': 'fresh', 'slots': 7}), 400)
+        self.assertEqual(post('quota', DEFAULT_LIMITS | {'fresh_day': 401}), 400)
+        self.assertEqual(post('quota', DEFAULT_LIMITS | {'history_day': 590}), 200)
+        with Archive(self.root / 'publications') as archive:
+            revision = archive.enqueue_test('Retry').revision_key()
+            archive.save_result(dict(revision=revision, reason='ConnectError', status='failed',
+                                     inputs_saved=False, mode='observation'))
+        self.assertEqual(post('retry', {'revision': revision}), 200)
+        self.assertEqual(post('retry', {'revision': revision}), 409)
+        queue = json.loads(self.request('GET', '/api/queue', **headers)[1])
+        self.assertEqual(queue['lanes']['history']['unfinished'], 1)
+        self.assertEqual(queue['lanes']['history']['slots'], 0)
+        self.assertEqual(queue['lanes']['fresh']['slots'], 3)
+        self.assertEqual(queue['quota']['history_day'], 590)
+
     def test_queue_pause_blocks_claims_and_preserves_new_arrivals(self) -> None:
         headers = {'Origin': self.origin, 'X-Operator-Session': self.session}
         url = '/api/queue/pause'
@@ -331,12 +363,11 @@ class OperatorTest(unittest.TestCase):
         self.assertTrue(json.loads(self.request('GET', '/api/queue', **headers)[1])['paused'])
         with Archive(self.root / 'publications') as archive:
             item = archive.enqueue_test('На паузе')
-            self.assertIsNone(archive.claim_next('observation'))
+            self.assertFalse(reserve_deliveries(archive))
         self.assertEqual(self.request('POST', url, body={'paused': False}, **headers)[0], 200)
         with Archive(self.root / 'publications') as archive:
-            row = archive.claim_next('observation')
-            assert row is not None
-            self.assertEqual(row['revision'], item.revision_key())
+            message, = reserve_deliveries(archive)
+            self.assertEqual(message[:2], (item.revision_key(), 'history'))
 
     def test_source_status_expires_after_the_next_expected_poll_and_grace(self) -> None:
         worker = self.operator.worker
@@ -893,6 +924,10 @@ class OperatorTest(unittest.TestCase):
             expect('document.querySelector(".detail-nav a")?.getAttribute("href") === "#testing" && '
                    'document.querySelector(".agent-trace-summary")?.innerText.includes("Тестовая новость")')
             evaluate('location.hash = "#queue"')
+            slots = 'document.querySelector("input[name=slots]")'
+            expect(f'{slots}?.value === "1"')
+            evaluate(f'{slots}.value = "3"; {slots}.form.requestSubmit()')
+            expect(f'{slots}.defaultValue === "3"')
             pause_button = 'Array.from(document.querySelectorAll(".panel-heading button")).find(b => b.textContent.includes("обработку"))'
             expect(f'{pause_button}?.disabled === false')
             evaluate(f'{pause_button}.click()')

@@ -32,7 +32,8 @@ function PublicationCard({ item, status, companies, footer, claimed }) {
 function QueuePost({ item, running, disabled, command }) {
   return <PublicationCard item={item} claimed={item.processing}
     status={<Badge tone={item.processing ? (running ? 'green' : 'amber') : 'neutral'}>
-      {item.processing ? (running ? 'В обработке' : 'Ожидает возобновления') : 'В очереди'}
+      {item.lane === 'fresh' ? 'Свежие' : 'История'} · {item.processing ? (running ? 'В обработке' : 'Ожидает возобновления')
+        : item.delivery === 'quota' ? 'Ожидает квоту' : item.delivery === 'reconcile' ? 'На сверке' : 'В очереди'}
     </Badge>}
     footer={item.processing
         ? item.started_at && <small>Начало обработки · {time(item.started_at)}</small>
@@ -43,7 +44,7 @@ function QueuePost({ item, running, disabled, command }) {
 
 const bindingTypes = { direct: 'Прямая связь', inferred: 'Гипотеза', uncertain: 'Неуверенная связь' };
 
-export function QueueHistory({ refresh }) {
+export function QueueHistory({ refresh, command, disabled }) {
   const [pages, setPages] = useState([null]);
   const before = pages.at(-1);
   const path = '/api/queue/history';
@@ -59,7 +60,8 @@ export function QueueHistory({ refresh }) {
           {company.name} · {bindingTypes[company.kind]}
         </Badge>) : <span>Нет сохранённой привязки к компании</span>}
       </span>}
-      footer={<small>Обработано · {time(item.at)}{item.reason && <> · {label(item.reason)}</>}</small>} />)}</ol>
+      footer={<><small>Обработано · {time(item.at)}{item.reason && <> · {label(item.reason)}</>}</small>
+        {item.status === 'failed' && <button disabled={disabled} onClick={() => command('queue/retry', { revision: item.revision })}>Повторить</button>}</>} />)}</ol>
     {(pages.length > 1 || data?.next) && <div className="actions queue-pages">
       <button className="button" disabled={before === null} onClick={() => setPages(pages.slice(0, -1))}>Назад</button>
       <small>Страница {pages.length}</small>
@@ -85,12 +87,36 @@ export function Queue({ refresh, online, busy, command, worker }) {
           caption={'Из них для контекста · ' + number.format(stats.context)} icon={CheckCheck} tone="green" />
         <Metric title="Ошибки за 24 ч" value={number.format(stats.failed)} caption="Неудачные обработки" icon={CircleAlert} tone="amber" />
       </div>
+      <Panel title="Параллелизм очередей" icon={ListOrdered} hint="Значение 0 приостанавливает запуск новых задач.">
+        <div className="queue-quotas">{Object.entries(data.lanes).map(([lane, { slots, active, unfinished }]) =>
+          <form key={lane + slots} onSubmit={event => {
+            event.preventDefault();
+            command('queue/slots', { lane, slots: Number(new FormData(event.currentTarget).get('slots')) });
+          }}>
+            <strong>{lane === 'fresh' ? 'Свежие' : 'История'}</strong>
+            <p>В работе · {active}　 Незавершённых · {unfinished}</p>
+            <label>Параллельных задач<input type="number" name="slots" min="0" max="6" required defaultValue={slots} /></label>
+            <button className="button" disabled={!online || busy}>Сохранить</button>
+          </form>)}</div>
+      </Panel>
       <Panel title="Запросы к OpenRouter" icon={Gauge} hint="Расход лимитов бесплатных моделей обработчиком">
-        <div className="queue-quotas">{[['За минуту', data.quota.minute, 20], ['С начала суток UTC', data.quota.day, 1000]].map(([name, used, max]) =>
+        <div className="queue-quotas">{[['За минуту', data.quota.minute, data.quota.minute_limit], ['История за минуту', data.quota.history_minute_used, data.quota.history_minute], ['С начала суток UTC', data.quota.day, data.quota.fresh_day + data.quota.history_day]].map(([name, used, max]) =>
           <label key={name}><span>{name}<strong>{number.format(used)} / {number.format(max)}</strong></span>
-            <meter min={0} max={max} value={used} high={max * .9} optimum={0} aria-label={name} />
+            {max > 0 && <meter min={0} max={max} value={used} high={max * .9} optimum={0} aria-label={name} />}
             {used >= max && <small>Лимит исчерпан</small>}
           </label>)}</div>
+        <p>Свежие · {data.quota.fresh_used}　 История · {data.quota.history_used}　 Заимствовано · {data.quota.borrowed}</p>
+        <form key={[data.quota.minute_limit, data.quota.history_minute, data.quota.fresh_day, data.quota.history_day].join('-')}
+          onSubmit={event => {
+            event.preventDefault();
+            command('queue/quota', Object.fromEntries(Array.from(new FormData(event.currentTarget), ([key, value]) => [key, Number(value)])));
+          }}>
+          <div className="queue-quotas">{Object.entries({ minute_limit: 'Общий предел за минуту', history_minute: 'История за минуту',
+            fresh_day: 'Свежие за сутки', history_day: 'История за сутки' }).map(([key, title]) =>
+            <label key={key}>{title}<input type="number" name={key} required min={key === 'minute_limit' ? 1 : 0}
+              max="1000" defaultValue={data.quota[key]} /></label>)}</div>
+          <button className="button" disabled={!online || busy}>Сохранить квоты</button>
+        </form>
       </Panel>
     </>}
     <Panel title="Публикации" icon={ListOrdered} hint={data?.paused ? 'Очередь на паузе. Новые публикации продолжают поступать.' : 'В порядке поступления'}

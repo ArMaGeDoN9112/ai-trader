@@ -127,7 +127,7 @@ function App() {
             <a href="#queue" aria-current={selection !== 'history' ? 'page' : undefined}><ListOrdered size={17} />В очереди</a>
             <a href="#queue/history" aria-current={selection === 'history' ? 'page' : undefined}><History size={17} />История обработки</a>
           </nav>
-          {selection === 'history' ? <QueueHistory refresh={refresh} />
+          {selection === 'history' ? <QueueHistory refresh={refresh} command={command} disabled={!online || busy} />
             : <Queue worker={status.worker} refresh={refresh} online={online} busy={busy} command={command} />}
         </div>}
         {screen === 'decisions' && <Decisions news={data} />}

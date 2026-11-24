@@ -9,7 +9,7 @@ import re
 from secrets import compare_digest, token_urlsafe
 from socket import create_server
 import sys
-from threading import Lock
+from threading import Event, Lock
 from time import monotonic
 from typing import Any
 from urllib.parse import parse_qs
@@ -24,8 +24,9 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from uvicorn import Config, Server
 
 from news_futures.storage.database import has_table, read_archive
-from news_futures.llm_clients.quota import request_counts
-from news_futures.storage.publications import Archive, QUEUE_QUERY, queue_paused, queue_rows
+from news_futures.llm_clients.quota import QUOTA_PATH, OpenRouterQuota, request_counts
+from news_futures.storage.delivery import LANES, ROUTED, manual_retry, queue_lanes
+from news_futures.storage.publications import Archive, QUEUE_QUERY, queue_paused
 from news_futures.api.news import (
     artifact, catalog_series, enqueue_test_news, fields, news_view, processing_history, testing_view, trace_view,
 )
@@ -231,7 +232,7 @@ def create_app(operator: Operator, host: str) -> FastAPI:
         with read_archive(path) as db:
             if not has_table(db, 'revisions'):
                 return False
-            ready = has_table(db, 'queue_pause') and has_table(db, 'runtime_queue_order')
+            ready = has_table(db, 'queue_pause') and has_table(db, 'queue_controls')
         if not ready:
             with Archive(path) as archive:
                 archive.initialize_runtime()
@@ -250,13 +251,17 @@ def create_app(operator: Operator, host: str) -> FastAPI:
             quota = request_counts()
             if not prepare_queue_archive():
                 return JSONResponse({'items': [], 'next': None, 'paused': False, 'quota': quota,
+                                     'lanes': {name: {'slots': 1, 'active': 0, 'unfinished': 0} for name in LANES},
                                      'stats': {'waiting': 0, 'claimed': 0, 'completed': 0, 'context': 0, 'failed': 0}})
             with read_archive(worker.directory / 'publications') as db:
                 paused = queue_paused(db)
-                rows = queue_rows(db, after)
+                lanes = queue_lanes(db)
+                rows = db.exec_driver_sql(f"""
+                    SELECT * FROM ({ROUTED}) q WHERE ordinal > %s ORDER BY ordinal LIMIT 51
+                """, (after,)).mappings().all()
                 stats = dict(db.exec_driver_sql(f"""
-                    SELECT count(*) FILTER (WHERE (result::json ->> 'status') IS DISTINCT FROM 'processing') AS waiting,
-                           count(*) FILTER (WHERE result::json ->> 'status' = 'processing') AS claimed
+                    SELECT count(*) FILTER (WHERE delivery!='running') AS waiting,
+                           count(*) FILTER (WHERE delivery='running') AS claimed
                     FROM ({QUEUE_QUERY}) AS queue
                 """).mappings().one())
                 stats.update(db.exec_driver_sql("""
@@ -272,9 +277,10 @@ def create_app(operator: Operator, host: str) -> FastAPI:
                 result = json.loads(row['result']) if row['result'] else {}
                 items.append(fields(publication, 'source', 'text', 'published_at', 'url') | {
                     'started_at': result.get('processing_started_at') or result.get('at'),
-                    'revision': row['revision'], 'processing': result.get('status') == 'processing',
+                    'revision': row['revision'], 'processing': row['delivery'] == 'running',
+                    'lane': row['target'], 'delivery': row['delivery'],
                 })
-            return JSONResponse(visible({'paused': paused, 'stats': stats, 'quota': quota, 'items': items, 'next': rows[49]['ordinal'] if len(rows) > 50 else None}))
+            return JSONResponse(visible({'paused': paused, 'lanes': lanes, 'stats': stats, 'quota': quota, 'items': items, 'next': rows[49]['ordinal'] if len(rows) > 50 else None}))
 
     @reads.get('/testing')
     def testing() -> JSONResponse:
@@ -357,6 +363,42 @@ def create_app(operator: Operator, host: str) -> FastAPI:
             await run_in_threadpool(save)
         return command_result(200, 'queue_paused' if body['paused'] else 'queue_resumed')
 
+    @commands.post('/queue/slots')
+    async def queue_slots(request: Request) -> JSONResponse:
+        try:
+            body = await read_json(request)
+            if (set(body) != {'lane', 'slots'} or body['lane'] not in LANES
+                    or type(body['slots']) != int or not 0 <= body['slots'] <= 6):
+                raise ValueError
+        except (ValueError, TimeoutError) as error:
+            raise HTTPException(400, 'invalid_request') from error
+
+        def save() -> None:
+            with Archive(worker.directory / 'publications') as archive:
+                archive.initialize_runtime()
+                with archive.transaction():
+                    archive.lock_writes()
+                    archive.db.exec_driver_sql(f"UPDATE queue_controls SET {body['lane']}=%s", (body['slots'],))
+
+        with read_errors():
+            await run_in_threadpool(save)
+        return command_result(200, 'settings_saved')
+
+    @commands.post('/queue/quota')
+    async def queue_quota(request: Request) -> JSONResponse:
+        def save(values: dict[str, int]) -> None:
+            OpenRouterQuota(QUOTA_PATH, Event()).configure(values)
+
+        try:
+            values = await read_json(request)
+            await run_in_threadpool(save, values)
+        except (ValueError, TimeoutError) as error:
+            raise HTTPException(400, 'invalid_quota') from error
+        except SQLAlchemyError as error:
+            raise HTTPException(503, 'archive_unavailable') from error
+        return command_result(200, 'settings_saved')
+
+    @commands.post('/queue/retry')
     @commands.post('/queue/remove')
     async def remove_from_queue(request: Request) -> JSONResponse:
         try:
@@ -369,11 +411,13 @@ def create_app(operator: Operator, host: str) -> FastAPI:
         def remove() -> bool:
             with Archive(worker.directory / 'publications') as archive:
                 archive.initialize_runtime()
+                if request.url.path.endswith('/retry'):
+                    return manual_retry(archive, body['revision'])
                 return archive.remove_pending(body['revision'])
 
         with read_errors():
             removed = await run_in_threadpool(remove)
-        return command_result(200, 'queue_removed') if removed else command_result(409, 'queue_changed')
+        return command_result(200, 'queue_retried' if request.url.path.endswith('/retry') else 'queue_removed') if removed else command_result(409, 'queue_changed')
 
     @commands.post('/testing')
     async def submit_test_news(request: Request) -> JSONResponse:
