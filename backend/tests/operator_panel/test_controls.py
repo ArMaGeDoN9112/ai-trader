@@ -23,7 +23,7 @@ from news_futures.runtime import Runtime
 from news_futures.common.artifacts import write_json
 from news_futures.common.errors import CredentialsError
 from news_futures.storage.publications import Archive
-from news_futures.api.news import trace_view
+from news_futures.api.news import NewsQueries
 from news_futures.api.settings import Preferences, profile_view
 from news_futures.api.supervisor import Worker
 from news_futures.api.trades import trades_view
@@ -203,7 +203,7 @@ class ManualCloseTest(RiskFixture):
         self.assertGreater(entry['requested'], entry['filled'])
         self.assertEqual((exit_order['side'], exit_order['filled'], exit_order['price']), ('buy', 3, '303'))
         self.assertEqual(detail['traces'], [{'kind': 'entry', 'revision': self.publication.revision_key()}])
-        trace = trace_view(self.root, self.account_id, self.publication.revision_key()) or {}
+        trace = NewsQueries(self.root, {}, {}).trace(self.account_id, self.publication.revision_key()) or {}
         self.assertEqual(trace['publication']['url'], 'https://t.me/rbc/1')
         self.assertEqual(trace['cycle_id'], intent.cycle_id)
 

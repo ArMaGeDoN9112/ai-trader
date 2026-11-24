@@ -40,7 +40,7 @@ from news_futures.llm_clients.chat import chat_model
 from news_futures.llm_clients.decisions import DecisionsClient, choices
 from news_futures.llm_clients.contracts import AnalysisModels
 from news_futures.common.artifacts import replace_json, write_json
-from news_futures.api.news import news_view, trace_view
+from news_futures.api.news import NewsQueries
 from news_futures.api.settings import Preferences
 from news_futures.storage.publications import Archive
 from news_futures.dataflows.publications import Publication, utc_now
@@ -311,7 +311,7 @@ class RuntimeAcceptance(RiskFixture):
 
     def test_manual_news_runs_in_sandbox_and_is_ineligible_for_execution(self) -> None:
         from news_futures.agents.analysis import TEAM_DIRECTORY
-        from news_futures.api.news import enqueue_test_news, testing_view
+        from news_futures.api.news import enqueue_test_news
         from news_futures.trading.risk import reserve_entry
 
         self.sandbox()
@@ -329,12 +329,10 @@ class RuntimeAcceptance(RiskFixture):
         result = self.report(incoming)['result']
         self.assertEqual(result['status'], 'candidate')
         self.write_broker.assert_not_called()
-        self.assertEqual(testing_view(self.root)['decisions'][0]['revision'], revision)
-        view = trace_view(self.root, self.account_id, revision)
+        self.assertEqual(NewsQueries(self.root, {}, {}).testing()['decisions'][0]['revision'], revision)
+        view = NewsQueries(self.root, {}, {}).trace(self.account_id, revision)
         self.assertTrue(view and view['testing'])
-        self.assertNotIn(revision, {row['revision'] for row in news_view(
-            self.root, self.profile_data, {}, {}, '',
-        )['decisions']})
+        self.assertNotIn(revision, {row['revision'] for row in NewsQueries(self.root, {}, {}).feed(self.profile_data, '')['decisions']})
         directory = self.root / 'decisions' / revision / TEAM_DIRECTORY
         with EventArchive(self.events_db) as events:
             self.assertNotIn(revision, {row['revision'] for row in events.history(current_only=True)})
@@ -431,7 +429,6 @@ class RuntimeAcceptance(RiskFixture):
         from news_futures.trading.approval import read_approval
         from news_futures.agents.analysis import TEAM_DIRECTORY
         from news_futures.common.errors import Rejected
-        from news_futures.api.news import trace_view
 
         self.sandbox()
         incoming = self.news(self.market, 'SBER опубликовал повышенный прогноз.')
@@ -501,7 +498,7 @@ class RuntimeAcceptance(RiskFixture):
                 self.assertNotIn('tools', request)
                 self.assertEqual(request['response_format']['type'], 'json_schema')
         self.assertTrue(endpoint.requests[0]['provider']['require_parameters'])
-        view = trace_view(self.root, self.account_id, incoming.revision_key())
+        view = NewsQueries(self.root, {}, {}).trace(self.account_id, incoming.revision_key())
         assert view is not None
         self.assertEqual(view['critic_status'], 'approved')
         self.assertTrue(any(step['kind'] == 'analyst' and step['output']['handoff_to'] == 'critic'
@@ -662,7 +659,7 @@ class RuntimeAcceptance(RiskFixture):
         report = self.report(incoming)
         self.assertEqual(report['category']['selected'], ['financial'])
         self.assertEqual(report['category']['candidates'], ['sber'])
-        trace = trace_view(self.root, self.account_id, incoming.revision_key())
+        trace = NewsQueries(self.root, {}, {}).trace(self.account_id, incoming.revision_key())
         assert trace is not None
         self.assertEqual([step['kind'] for step in trace['steps'][:3]], ['publication', 'category', 'route'])
         self.assertEqual([step['kind'] for step in trace['steps'][3:6]], ['position', 'instrument', 'coordinator'])
@@ -1119,7 +1116,7 @@ class RuntimeAcceptance(RiskFixture):
             report = self.report(publication)
             self.assertEqual(report['result']['reason'], reason)
             self.assertEqual(report['position_check']['held_contract_id'], self.contract_id)
-            trace = trace_view(self.root, self.account_id, publication.revision_key())
+            trace = NewsQueries(self.root, {}, {}).trace(self.account_id, publication.revision_key())
             assert trace is not None
             self.assertEqual(trace['status'], 'skipped')
             self.assertTrue(any(step['kind'] == 'position' for step in trace['steps']))
@@ -1135,7 +1132,7 @@ class RuntimeAcceptance(RiskFixture):
         self.assertEqual([request['model'] for request in endpoint.requests], ['test/analyst'] * 3)
         self.assertIsNone(self.report()['broker']['position'])
 
-        view = news_view(self.root, self.profile_data, {}, {}, 'sber')
+        view = NewsQueries(self.root, {}, {}).feed(self.profile_data, 'sber')
         self.assertIn('enter', [order['action'] for order in view['orders']])
         self.assertTrue(all(order['contract_id'] == self.contract_id for order in view['orders']))
 

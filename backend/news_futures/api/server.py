@@ -27,7 +27,7 @@ from news_futures.llm_clients.quota import QUOTA_PATH, OpenRouterQuota, request_
 from news_futures.storage.delivery import LANES, RevisionQueue
 from news_futures.storage.publications import Archive
 from news_futures.api.news import (
-    artifact, catalog_series, enqueue_test_news, fields, news_view, processing_history, testing_view, trace_view,
+    NewsQueries, artifact, catalog_series, enqueue_test_news, fields,
 )
 from news_futures.api.redaction import visible
 from news_futures.api.settings import Preferences
@@ -71,8 +71,7 @@ class Operator:
                  frontend: Path | None = None):
         self.worker = worker
         self.worker.channels = channels
-        self.catalog = catalog or {}
-        self.series = series or {}
+        self.news_queries = NewsQueries(worker.directory, catalog or {}, series or {})
         self.share_companies = share_companies or {}
         self.ca_file = ca_file
         self.frontend = frontend.resolve() if frontend is not None else None
@@ -206,14 +205,13 @@ def create_app(operator: Operator, host: str) -> FastAPI:
     @reads.get('/news')
     def news(request: Request) -> JSONResponse:
         with read_errors():
-            value = news_view(worker.directory, worker.profile, operator.catalog, operator.series,
-                              query_value(request, 'company'))
+            value = operator.news_queries.feed(worker.profile, query_value(request, 'company'))
             return JSONResponse(visible(value))
 
     @reads.get('/trace')
     def trace(request: Request) -> JSONResponse:
         with read_errors():
-            value = trace_view(worker.directory, worker.profile['account_id'], query_value(request, 'revision'))
+            value = operator.news_queries.trace(worker.profile['account_id'], query_value(request, 'revision'))
         if value is None:
             raise HTTPException(404)
         return JSONResponse(value)
@@ -229,9 +227,7 @@ def create_app(operator: Operator, host: str) -> FastAPI:
     @reads.get('/queue/history')
     def queue_history(before: int | None = None) -> JSONResponse:
         with read_errors():
-            value = (processing_history(worker.directory, operator.catalog, before) if RevisionQueue.prepare_archive(worker.directory / 'publications')
-                     else {'items': [], 'next': None})
-            return JSONResponse(visible(value))
+            return JSONResponse(visible(operator.news_queries.history(before)))
 
     @reads.get('/queue')
     def queue(after: int = 0) -> JSONResponse:
@@ -252,7 +248,7 @@ def create_app(operator: Operator, host: str) -> FastAPI:
     @reads.get('/testing')
     def testing() -> JSONResponse:
         with read_errors():
-            return JSONResponse(visible(testing_view(worker.directory)))
+            return JSONResponse(visible(operator.news_queries.testing()))
 
     @reads.get('/controls')
     def controls() -> JSONResponse:
