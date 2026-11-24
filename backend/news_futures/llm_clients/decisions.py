@@ -3,7 +3,6 @@
 import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
-from functools import partial
 import json
 from typing import Any
 
@@ -55,66 +54,74 @@ def chat_body(model: str, questions: dict[str, Any], state: dict[str, Any], aggr
     return body
 
 
-def request_choices(http_transport: httpx.AsyncBaseTransport | None, token: str, model: str, questions: dict[str, Any],
-                    state: dict[str, Any], keys: dict[str, str], *, timeout: float,
-                    transport: DecisionsTransport = 'decisions', aggregator: Aggregator = 'openrouter',
-                    quota: OpenRouterQuota | None = None) -> BatchDecision:
-    metadata = None
-    chat = transport == 'chat'
-    url = GROQ_CHAT_URL if aggregator == 'groq' else CHAT_URL if chat else DECISIONS_URL
+class DecisionsClient:
+    def __init__(
+        self, aggregator: Aggregator, transport: DecisionsTransport, token: str | None,
+        quota: OpenRouterQuota | None = None, http_transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        if aggregator == 'groq' and transport != 'chat':
+            raise ValueError('invalid_groq_routing_transport')
+        self._aggregator = aggregator
+        self._transport = transport
+        self._token = token if token is not None else load_token(aggregator, 'api_key')
+        self._quota = quota
+        self._http_transport = http_transport
 
-    async def send() -> httpx.Response:
-        async with asyncio.timeout(timeout), httpx.AsyncClient(transport=http_transport, timeout=timeout) as client:
-            return await client.post(
-                url, headers={'Authorization': f'Bearer {token}'},
-                json=(chat_body(model, questions, state, aggregator) if chat
-                      else {'model': model, 'questions': questions, 'state': state}),
-            )
+    def choose(self, model: str, questions: dict[str, Any], state: dict[str, Any],
+               keys: dict[str, str], *, timeout: float) -> BatchDecision:
+        metadata = None
+        chat = self._transport == 'chat'
+        url = GROQ_CHAT_URL if self._aggregator == 'groq' else CHAT_URL if chat else DECISIONS_URL
 
-    try:
-        response = (quota.send(model, lambda: asyncio.run(send()))
-                    if quota is not None and aggregator == 'openrouter' else asyncio.run(send()))
-        response.raise_for_status()
-        payload = response.json()
-        if chat and isinstance(usage := payload.get('usage'), dict):
-            payload = payload | {'usage': usage | {
-                'input_tokens': usage.get('prompt_tokens'), 'output_tokens': usage.get('completion_tokens'),
-            }}
-        metadata = DecisionMetadata.model_validate(payload)
-        metadata = metadata.model_copy(update={
-            key: value.replace(token, '[redacted]') if value else None
-            for key, value in (('model', metadata.model), ('id', metadata.id), ('provider', metadata.provider))
-        })
-        if chat:
-            choice, = payload['choices']
-            message = choice['message']
-            if choice['finish_reason'] != 'stop' or message.get('refusal') or message.get('tool_calls'):
+        async def send() -> httpx.Response:
+            async with asyncio.timeout(timeout), httpx.AsyncClient(transport=self._http_transport, timeout=timeout) as client:
+                return await client.post(
+                    url, headers={'Authorization': f'Bearer {self._token}'},
+                    json=(chat_body(model, questions, state, self._aggregator) if chat
+                          else {'model': model, 'questions': questions, 'state': state}),
+                )
+
+        try:
+            response = (self._quota.send(model, lambda: asyncio.run(send()))
+                        if self._quota is not None and self._aggregator == 'openrouter' else asyncio.run(send()))
+            response.raise_for_status()
+            payload = response.json()
+            if chat and isinstance(usage := payload.get('usage'), dict):
+                payload = payload | {'usage': usage | {
+                    'input_tokens': usage.get('prompt_tokens'), 'output_tokens': usage.get('completion_tokens'),
+                }}
+            metadata = DecisionMetadata.model_validate(payload)
+            metadata = metadata.model_copy(update={
+                key: value.replace(self._token, '[redacted]') if value else None
+                for key, value in (('model', metadata.model), ('id', metadata.id), ('provider', metadata.provider))
+            })
+            if chat:
+                choice, = payload['choices']
+                message = choice['message']
+                if choice['finish_reason'] != 'stop' or message.get('refusal') or message.get('tool_calls'):
+                    raise ValueError('invalid_decisions_response')
+                raw_answers = json.loads(message['content'])
+            else:
+                raw_answers = payload.get('answers')
+            answers = TypeAdapter(dict[str, Choice]).validate_python(raw_answers, strict=True)
+            if (answers.keys() != keys.keys() or payload.get('error') is not None
+                    or not metadata.id or not metadata.model
+                    or any(answer.probabilities.keys() != questions[key]['criteria'].keys()
+                           for key, answer in answers.items())):
                 raise ValueError('invalid_decisions_response')
-            raw_answers = json.loads(message['content'])
-        else:
-            raw_answers = payload.get('answers')
-        answers = TypeAdapter(dict[str, Choice]).validate_python(raw_answers, strict=True)
-        if (answers.keys() != keys.keys() or payload.get('error') is not None
-                or not metadata.id or not metadata.model
-                or any(answer.probabilities.keys() != questions[key]['criteria'].keys()
-                       for key, answer in answers.items())):
-            raise ValueError('invalid_decisions_response')
-        return BatchDecision(metadata, {company_id: answers[key] for key, company_id in keys.items()})
-    except httpx.HTTPStatusError as exc:
-        return BatchDecision(error=f'http_{exc.response.status_code}')
-    except (TimeoutError, httpx.TimeoutException):
-        return BatchDecision(error=f'{aggregator}_timeout')
-    except httpx.RequestError:
-        return BatchDecision(error='service_unavailable')
-    except (ValueError, KeyError, TypeError, AttributeError):
-        return BatchDecision(metadata, error='invalid_decision')
+            return BatchDecision(metadata, {company_id: answers[key] for key, company_id in keys.items()})
+        except httpx.HTTPStatusError as exc:
+            return BatchDecision(error=f'http_{exc.response.status_code}')
+        except (TimeoutError, httpx.TimeoutException):
+            return BatchDecision(error=f'{self._aggregator}_timeout')
+        except httpx.RequestError:
+            return BatchDecision(error='service_unavailable')
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return BatchDecision(metadata, error='invalid_decision')
 
 
 @contextmanager
 def choices(http_transport: httpx.AsyncBaseTransport | None = None, token: str | None = None, *,
             transport: DecisionsTransport = 'decisions', aggregator: Aggregator = 'openrouter',
             quota: OpenRouterQuota | None = None) -> Iterator[Choose]:
-    if aggregator == 'groq' and transport != 'chat':
-        raise ValueError('invalid_groq_routing_transport')
-    key = token if token is not None else load_token(aggregator, 'api_key')
-    yield partial(request_choices, http_transport, key, transport=transport, aggregator=aggregator, quota=quota)
+    yield DecisionsClient(aggregator, transport, token, quota, http_transport=http_transport).choose

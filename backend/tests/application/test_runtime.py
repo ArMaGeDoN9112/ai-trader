@@ -37,7 +37,7 @@ from news_futures.common.paths import DECISIONS_SETTINGS, GROQ_SETTINGS, REVIEW_
 from news_futures.trading.execution import Fill
 from news_futures.brokers.contracts import UnsupportedFuturesUnits
 from news_futures.llm_clients.chat import chat_model
-from news_futures.llm_clients.decisions import choices, request_choices
+from news_futures.llm_clients.decisions import DecisionsClient, choices
 from news_futures.llm_clients.contracts import AnalysisModels
 from news_futures.common.artifacts import replace_json, write_json
 from news_futures.api.news import news_view, trace_view
@@ -151,8 +151,10 @@ class RuntimeAcceptance(RiskFixture):
         self.instrument_requests: list[dict[str, Any]] = []
         self.instrument_choice = 'contract_0'
         jev_network = httpx.MockTransport(self.jev_reply)
-        self.enterContext(patch('news_futures.llm_clients.decisions.request_choices',
-                                side_effect=lambda _network, *args, **kw: request_choices(jev_network, *args, **kw)))
+        self.enterContext(patch('news_futures.llm_clients.decisions.DecisionsClient',
+                                side_effect=lambda aggregator, transport, token, quota, *, http_transport: DecisionsClient(
+                                    aggregator, transport, token, quota, jev_network if http_transport is None else http_transport,
+                                )))
         self.catalog = self.root / 'catalog.json'
         write_json(self.catalog, {'operations': {'catalog': {'availability': 'available', 'data': [
             {'company_id': company, 'company_name': company.upper(), 'ticker': company.upper(),
@@ -919,8 +921,10 @@ class RuntimeAcceptance(RiskFixture):
               patch('news_futures.llm_clients.chat.GroqChat', side_effect=lambda **kw: GroqChat(http_client=client, **kw)),
               patch('news_futures.llm_clients.chat.load_token', return_value='groq-test-key') as token,
               patch('news_futures.llm_clients.decisions.load_token', return_value='groq-route-key') as routing_token,
-              patch('news_futures.llm_clients.decisions.request_choices',
-                    side_effect=lambda _, *args, **kw: request_choices(httpx.MockTransport(route_reply), *args, **kw)),
+              patch('news_futures.llm_clients.decisions.DecisionsClient',
+                    side_effect=lambda aggregator, transport, token, quota, *, http_transport: DecisionsClient(
+                        aggregator, transport, token, quota, httpx.MockTransport(route_reply),
+                    )),
               patch('builtins.print')):
             self.process_with(runtime)
         self.assertEqual(token.call_count, 8)
@@ -981,7 +985,7 @@ class RuntimeAcceptance(RiskFixture):
             archive.initialize_runtime()
             archive.save_batch(incoming.source, self.market.pts, [incoming])
         network = httpx.MockTransport(reply)
-        with (patch('news_futures.llm_clients.decisions.request_choices', wraps=request_choices), patch('builtins.print')):
+        with patch('builtins.print'):
             runtime = Runtime(settings, lambda *_: self.broker, None, models=AnalysisModels(
                 endpoint.model, lambda *, transport, aggregator: choices(
                     network, 'test-key', transport=transport, aggregator=aggregator,
