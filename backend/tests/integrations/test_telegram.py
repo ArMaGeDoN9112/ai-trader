@@ -15,7 +15,7 @@ from news_futures.storage.delivery import RevisionQueue
 from news_futures.storage.publications import Archive
 from news_futures.dataflows.publications import utc_now
 from news_futures.dataflows.telegram import (
-    Difference, Source, TelethonTransport, collect, configured_channels, session_path, watch_channel,
+    ChannelCollector, Difference, Source, TelethonTransport, configured_channels, session_path,
     run_telegram,
     open_client,
 )
@@ -32,17 +32,17 @@ class CollectionTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_seven_days_history_new_edit_repeated_delivery_and_restart(self) -> None:
         transport = self.transport
-        await collect(transport, self.archive, transport.source)
+        await ChannelCollector(transport, self.archive, transport.source.username, True).collect()
         self.assertEqual(transport.windows[0][1] - transport.windows[0][0], timedelta(days=7))
         self.assertEqual(self.archive.report()['revisions'][0]['status'], 'context_only')
         now = utc_now()
         live = replace(transport.original, external_id='2', text='Новость', published_at=now)
         edit = replace(live, text='Исправление', edited_at=now, change='edit')
         transport.differences = [Difference(11, [live], final=False), Difference(12, [edit])]
-        await collect(transport, self.archive, transport.source)
+        await ChannelCollector(transport, self.archive, transport.source.username, True).collect()
         self.archive.process_pending(process_publication)
         transport.differences = [Difference(12, [replace(edit, received_at=utc_now())])]
-        await collect(transport, self.archive, transport.source)
+        await ChannelCollector(transport, self.archive, transport.source.username, True).collect()
         self.assertEqual(len(transport.windows), 1)
         self.assertEqual(transport.requests, [10, 10, 11, 12])
         self.assertEqual(len(self.archive.report()['revisions']), 3)
@@ -51,7 +51,7 @@ class CollectionTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_save_does_not_ack_and_other_source_continues(self) -> None:
         transport = self.transport
-        await collect(transport, self.archive, transport.source)
+        await ChannelCollector(transport, self.archive, transport.source.username, True).collect()
         live = replace(transport.original, external_id='2', published_at=utc_now())
         transport.differences = [Difference(11, [live])]
         self.archive.db.exec_driver_sql("ALTER TABLE channels ADD CONSTRAINT fail_one CHECK (source <> 'telegram:123' OR pts <> 11)")
@@ -60,8 +60,8 @@ class CollectionTest(unittest.IsolatedAsyncioTestCase):
         other.messages = []
         with patch('sys.stderr', new_callable=StringIO) as errors, patch('sys.stdout', new_callable=StringIO):
             results = await asyncio.gather(
-                watch_channel(transport, self.archive, 'example', True),
-                watch_channel(other, self.archive, 'second', True),
+                ChannelCollector(transport, self.archive, 'example', True).watch(),
+                ChannelCollector(other, self.archive, 'second', True).watch(),
             )
         self.assertEqual(results, [False, True])
         self.assertIn('CheckViolation', errors.getvalue())
@@ -69,14 +69,14 @@ class CollectionTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(self.archive.cursor(other.source.id))
         self.archive.db.exec_driver_sql('ALTER TABLE channels DROP CONSTRAINT fail_one')
         transport.differences = [Difference(11, [live])]
-        await collect(transport, self.archive, transport.source)
+        await ChannelCollector(transport, self.archive, transport.source.username, True).collect()
         self.assertEqual(transport.requests[-1], 10)
         self.assertEqual(len(self.archive.report()['revisions']), 2)
 
     async def test_unavailable_history_is_error_not_success(self) -> None:
         with patch.object(self.transport, 'history', side_effect=OSError('unavailable')):
             with self.assertRaises(OSError):
-                await collect(self.transport, self.archive, self.transport.source)
+                await ChannelCollector(self.transport, self.archive, self.transport.source.username, True).collect()
         self.assertIsNone(self.archive.cursor(self.transport.source.id))
 
     async def test_startup_processes_live_history_in_chronological_order(self) -> None:
@@ -84,7 +84,7 @@ class CollectionTest(unittest.IsolatedAsyncioTestCase):
         older, newer = [replace(self.transport.original, external_id=str(i),
                                 published_at=since + timedelta(seconds=i)) for i in (1, 2)]
         self.transport.messages = [newer, older]
-        await collect(self.transport, self.archive, self.transport.source, live_since=since)
+        await ChannelCollector(self.transport, self.archive, self.transport.source.username, True, live_since=since).collect()
         self.archive.initialize_runtime()
         self.assertEqual([row['revision'] for row in self.archive.pending_revisions()],
                          [older.revision_key(), newer.revision_key()])
@@ -110,19 +110,19 @@ class CollectionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row['revision'] for row in self.archive.pending_revisions()], [items[2].revision_key()])
 
     async def test_unfinished_difference_requires_cursor_progress(self) -> None:
-        await collect(self.transport, self.archive, self.transport.source)
+        await ChannelCollector(self.transport, self.archive, self.transport.source.username, True).collect()
         self.transport.differences = [Difference(10, [], final=False)]
         with self.assertRaisesRegex(ValueError, 'channel_cursor_stalled'):
-            await collect(self.transport, self.archive, self.transport.source)
+            await ChannelCollector(self.transport, self.archive, self.transport.source.username, True).collect()
 
     async def test_too_long_recovers_available_history_and_marks_lost_editions(self) -> None:
         transport = self.transport
-        await collect(transport, self.archive, transport.source)
+        await ChannelCollector(transport, self.archive, transport.source.username, True).collect()
         transport.differences = [Difference(20, [], too_long=True)]
         transport.pts = 20
         live = replace(transport.original, external_id='2', published_at=utc_now())
         transport.messages = [live]
-        await collect(transport, self.archive, transport.source)
+        await ChannelCollector(transport, self.archive, transport.source.username, True).collect()
         report = self.archive.report()
         self.assertIn('intermediate_editions_and_deleted_posts_unrecoverable',
                       [row['code'] for row in report['notices']])
@@ -135,7 +135,7 @@ class CollectionTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_nonfinal_page_does_not_advance_history_recovery_time(self) -> None:
         transport = self.transport
-        await collect(transport, self.archive, transport.source)
+        await ChannelCollector(transport, self.archive, transport.source.username, True).collect()
         before = dict(self.archive.cursor(transport.source.id))  # type: ignore[arg-type]
         transport.differences = [Difference(11, [], final=False)]
         original_difference = transport.difference
@@ -147,7 +147,7 @@ class CollectionTest(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(transport, 'difference', side_effect=fail_second):
             with self.assertRaises(OSError):
-                await collect(transport, self.archive, transport.source)
+                await ChannelCollector(transport, self.archive, transport.source.username, True).collect()
         after = dict(self.archive.cursor(transport.source.id))  # type: ignore[arg-type]
         self.assertEqual(after['pts'], 11)
         self.assertEqual(after['checked_at'], before['checked_at'])
@@ -156,17 +156,17 @@ class CollectionTest(unittest.IsolatedAsyncioTestCase):
         transport = self.transport
         poll = utc_now().replace(microsecond=500_000)
         with patch('news_futures.dataflows.telegram.utc_now', return_value=poll):
-            await collect(transport, self.archive, transport.source)
+            await ChannelCollector(transport, self.archive, transport.source.username, True).collect()
         incoming = replace(transport.original, external_id='2', published_at=poll.replace(microsecond=0))
         transport.messages.append(incoming)
         transport.pts = 20
         transport.differences = [Difference(20, [], too_long=True)]
-        await collect(transport, self.archive, transport.source)
+        await ChannelCollector(transport, self.archive, transport.source.username, True).collect()
         self.assertEqual([row['historical'] for row in self.archive.report()['revisions']], [1, 0])
 
     async def test_error_messages_do_not_leak_exception_contents(self) -> None:
         with patch('sys.stderr', new_callable=StringIO) as errors:
-            result = await watch_channel(self.transport, self.archive, 'broken', True)
+            result = await ChannelCollector(self.transport, self.archive, 'broken', True).watch()
         self.assertFalse(result)
         self.assertNotIn('sensitive', errors.getvalue() + json.dumps(self.archive.report()))
         self.assertIn('OSError', errors.getvalue())

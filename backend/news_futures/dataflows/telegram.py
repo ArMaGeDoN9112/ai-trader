@@ -65,94 +65,108 @@ def validate_channels(channels: object) -> list[str]:
     return names
 
 
-async def collect(transport: Transport, archive: Archive, source: Source, *,
-                  live_since: datetime | None = None) -> int:
-    state = archive.cursor(source.id)
-    if state is None:
-        pts = await transport.current_pts(source)
-        until = utc_now()
-        since = until - timedelta(days=7)
-        history = await transport.history(source, since, until)
-        history.sort(key=lambda item: item.edited_at or item.published_at)
-        archive.save_batch(source.id, pts, history, historical=live_since is None, checked_at=until,
-                           history_since=since, history_before=live_since, notices=(
-            'initial_history_available_only_7_days',
-            'prior_and_intermediate_editions_unavailable',
-        ))
-        state = archive.cursor(source.id)
-        assert state is not None
-    while True:
-        requested_at = utc_now()
-        difference = await transport.difference(source, state['pts'])
-        notices: tuple[str, ...] = ()
-        publications = difference.publications
-        if difference.too_long:
-            # Snapshot before scanning, so updates during recovery remain replayable.
-            pts = await transport.current_pts(source)
-            history = await transport.history(
-                source, datetime.fromisoformat(state['history_since']), utc_now(),
+class ChannelCollector:
+    def __init__(
+        self, transport: Transport, archive: Archive, username: str, once: bool, *,
+        first_poll: asyncio.Event | None = None,
+        on_source: Callable[[str, bool, int], None] | None = None,
+        live_since: datetime | None = None,
+    ) -> None:
+        self._transport = transport
+        self._archive = archive
+        self._username = username
+        self._once = once
+        self._first_poll = first_poll
+        self._on_source = on_source
+        self._live_since = live_since
+        self._source: Source | None = None
+        self._wake = asyncio.Event()
+
+    def wake(self, channel_id: int | None) -> None:
+        if self._source is not None and self._source.channel_id == channel_id:
+            self._wake.set()
+
+    async def collect(self) -> int:
+        if self._source is None:
+            self._source = await self._transport.resolve(self._username)
+        source = self._source
+        self._wake.clear()
+        state = self._archive.cursor(source.id)
+        if state is None:
+            pts = await self._transport.current_pts(source)
+            until = utc_now()
+            since = until - timedelta(days=7)
+            history = await self._transport.history(source, since, until)
+            history.sort(key=lambda item: item.edited_at or item.published_at)
+            self._archive.save_batch(
+                source.id, pts, history, historical=self._live_since is None, checked_at=until,
+                history_since=since, history_before=self._live_since,
+                notices=('initial_history_available_only_7_days', 'prior_and_intermediate_editions_unavailable'),
             )
-            publications = sorted(history + publications, key=lambda item: item.edited_at or item.published_at)
-            notices = ('channel_difference_too_long', 'history_available_only',
-                       'intermediate_editions_and_deleted_posts_unrecoverable')
-        else:
-            pts = difference.pts
-        if pts == state['pts'] and (not difference.final or difference.too_long):
-            raise ValueError('channel_cursor_stalled')
-        checkpoint_time = (requested_at if difference.final and not difference.too_long
-                           else datetime.fromisoformat(state['checked_at']))
-        archive.save_batch(source.id, pts, publications,
-                           history_before=checkpoint_time.replace(microsecond=0) if difference.too_long else None,
-                           notices=notices, checked_at=checkpoint_time)
-        state = archive.cursor(source.id)
-        assert state is not None
-        if difference.final and not difference.too_long:
-            return max(1, difference.timeout)
+            state = self._archive.cursor(source.id)
+            assert state is not None
+        while True:
+            requested_at = utc_now()
+            difference = await self._transport.difference(source, state['pts'])
+            notices: tuple[str, ...] = ()
+            publications = difference.publications
+            if difference.too_long:
+                # Snapshot before scanning, so updates during recovery remain replayable.
+                pts = await self._transport.current_pts(source)
+                history = await self._transport.history(
+                    source, datetime.fromisoformat(state['history_since']), utc_now(),
+                )
+                publications = sorted(history + publications, key=lambda item: item.edited_at or item.published_at)
+                notices = ('channel_difference_too_long', 'history_available_only',
+                           'intermediate_editions_and_deleted_posts_unrecoverable')
+            else:
+                pts = difference.pts
+            if pts == state['pts'] and (not difference.final or difference.too_long):
+                raise ValueError('channel_cursor_stalled')
+            checkpoint_time = (requested_at if difference.final and not difference.too_long
+                               else datetime.fromisoformat(state['checked_at']))
+            self._archive.save_batch(
+                source.id, pts, publications,
+                history_before=checkpoint_time.replace(microsecond=0) if difference.too_long else None,
+                notices=notices, checked_at=checkpoint_time,
+            )
+            state = self._archive.cursor(source.id)
+            assert state is not None
+            if difference.final and not difference.too_long:
+                return max(1, difference.timeout)
 
-
-async def watch_channel(transport: Transport, archive: Archive, username: str, once: bool, *,
-                        first_poll: asyncio.Event | None = None,
-                        on_source: Callable[[str, bool, int], None] | None = None,
-                        live_since: datetime | None = None,
-                        wakeups: dict[int, asyncio.Event] | None = None) -> bool:
-    source: Source | None = None
-    wake: asyncio.Event | None = None
-    while True:
-        delay = 5
-        ok = False
-        try:
-            if source is None:
-                source = await transport.resolve(username)
-                if wakeups is not None:
-                    wake = wakeups.setdefault(source.channel_id, asyncio.Event())
-            if wake is not None:
-                wake.clear()
-            delay = await collect(transport, archive, source, live_since=live_since)
-            ok = True
-            print(json.dumps({'source': source.id, 'status': 'received'}, ensure_ascii=False), flush=True)
-        except Exception as error:
-            # Exception messages can contain phone numbers, requests or session material.
-            code = type(error.orig if isinstance(error, DBAPIError) else error).__name__
-            identity = source.id if source else f'telegram:@{username}'
+    async def watch(self) -> bool:
+        while True:
+            delay = 5
+            ok = False
             try:
-                archive.notice(identity, code)
-            except Exception:
-                pass  # Storage can be unavailable too; stderr remains an independent signal.
-            print(json.dumps({'source': identity, 'error': code}), file=sys.stderr, flush=True)
-            delay = max(5, int(getattr(error, 'seconds', 5)))
-        if on_source is not None:
-            on_source(username, ok, delay)
-        if once:
-            return ok
-        if first_poll is not None:
-            first_poll.set()
-        if ok and wake is not None:
-            try:
-                await asyncio.wait_for(wake.wait(), timeout=delay)
-            except TimeoutError:
-                pass
-        else:
-            await asyncio.sleep(delay)
+                delay = await self.collect()
+                ok = True
+                assert self._source is not None
+                print(json.dumps({'source': self._source.id, 'status': 'received'}, ensure_ascii=False), flush=True)
+            except Exception as error:
+                # Exception messages can contain phone numbers, requests or session material.
+                code = type(error.orig if isinstance(error, DBAPIError) else error).__name__
+                identity = self._source.id if self._source else f'telegram:@{self._username}'
+                try:
+                    self._archive.notice(identity, code)
+                except Exception:
+                    pass  # Storage can be unavailable too; stderr remains an independent signal.
+                print(json.dumps({'source': identity, 'error': code}), file=sys.stderr, flush=True)
+                delay = max(5, int(getattr(error, 'seconds', 5)))
+            if self._on_source is not None:
+                self._on_source(self._username, ok, delay)
+            if self._once:
+                return ok
+            if self._first_poll is not None:
+                self._first_poll.set()
+            if ok:
+                try:
+                    await asyncio.wait_for(self._wake.wait(), timeout=delay)
+                except TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(delay)
 
 
 async def process_queue(process: Callable[[], Awaitable[None]]) -> None:
@@ -322,14 +336,17 @@ async def run_telegram(
             'pts': state.pts, 'qts': state.qts, 'seq': state.seq, 'date': state.date.isoformat(),
         })
         transport = TelethonTransport(client)
-        wakeups: dict[int, asyncio.Event] = {}
+        ready = [asyncio.Event() for _ in channels]
+        collectors = [ChannelCollector(transport, archive, name, once, first_poll=polled,
+                                       on_source=on_source, live_since=live_since)
+                      for name, polled in zip(channels, ready)]
 
         async def channel_update(update: Any) -> None:
             channel_id = (getattr(update.message.peer_id, 'channel_id', None)
                           if isinstance(update, (types.UpdateNewChannelMessage, types.UpdateEditChannelMessage))
                           else update.channel_id)
-            if channel_id in wakeups:
-                wakeups[channel_id].set()
+            for collector in collectors:
+                collector.wake(channel_id)
 
         if not once:
             client.add_event_handler(channel_update, events.Raw(types=(
@@ -343,11 +360,8 @@ async def run_telegram(
             archive.process_pending(process_publication)
 
         consume = process if process is not None else simulate
-        ready = [asyncio.Event() for _ in channels]
         async with asyncio.TaskGroup() as tasks:
-            watchers = [tasks.create_task(watch_channel(transport, archive, name, once, first_poll=polled,
-                                                        on_source=on_source, live_since=live_since, wakeups=wakeups))
-                        for name, polled in zip(channels, ready)]
+            watchers = [tasks.create_task(collector.watch()) for collector in collectors]
             if not once:
                 await asyncio.gather(*(polled.wait() for polled in ready))
                 tasks.create_task(process_queue(consume))
