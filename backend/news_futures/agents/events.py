@@ -209,6 +209,67 @@ def event_report(events: EventStore, company_id: str | None = None, *, through_d
     }
 
 
+def _event_candidates(
+    current: list[dict[str, Any]], publication: dict[str, Any], incoming_companies: set[str],
+) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]], list[dict[str, Any]], int]:
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for row in current:
+        groups.setdefault(row['event_id'], []).append(row)
+    earlier_editions = [row for row in current if row['publication']['id'] == publication['id']]
+    related = {row['event_id'] for row in earlier_editions}
+    incoming_words = word_prefixes(publication['text'])
+    ranked = []
+    for event_id, members in groups.items():
+        overlap = max(len(incoming_words & word_prefixes(row['publication']['text'])) for row in members)
+        common = len(incoming_companies & companies(members))
+        if event_id in related or common or overlap:
+            ranked.append((event_id in related, overlap, common, members[-1]['decision_id'], event_id))
+    ranked.sort(reverse=True)
+    # shortcut: lexical and company overlap can miss paraphrases, calibrate retrieval on labeled news.
+    candidates: list[dict[str, Any]] = []
+    for *_, event_id in ranked[:MAX_CANDIDATES]:
+        members = groups[event_id]
+        material = [row for row in members if row['kind'] != 'repeat'] or members
+        prior = [row for row in earlier_editions if row['event_id'] == event_id]
+        evidence = {row['revision']: row for row in [material[0], *material[-2:], *prior[-1:]]}
+        candidates.append({'event_id': event_id, 'revision_count': len(members), 'evidence': [
+            {'revision': row['revision'], 'publication': model_publication(row['publication'])}
+            for row in evidence.values()
+        ]})
+
+    return groups, earlier_editions, candidates, len(ranked)
+
+
+def _event_decision(
+    published_at: str, groups: dict[str, list[dict[str, Any]]], candidates: list[dict[str, Any]],
+    ranked_count: int, affected: set[str], assessment: EventAssessment | None, call: dict[str, Any] | None,
+) -> dict[str, Any]:
+    target = assessment.event_id if assessment and assessment.match == 'same' else None
+    kind = 'unmatched'
+    if assessment and assessment.match == 'same':
+        kind = {'none': 'repeat', 'uncertain': 'uncertain_update'}.get(assessment.change or '', 'update')
+    elif assessment and assessment.match == 'uncertain':
+        kind = 'uncertain_match'
+    elif call and call['error']:
+        kind = 'model_error'
+    if assessment and assessment.event_id:
+        affected |= companies(groups[assessment.event_id])
+    elif not affected and kind in {'uncertain_match', 'model_error'}:
+        affected = {company for candidate in candidates for company in companies(groups[candidate['event_id']])}
+    basis = event_basis(groups[target]) if target else None
+    return {
+        'recorded_at': utc_now().isoformat(), 'event_id': target or uuid4().hex, 'kind': kind,
+        'basis_at': basis if basis or kind == 'repeat' else published_at,
+        'analysis_company_ids': sorted(affected) if kind != 'repeat' else [],
+        'assessment': assessment.model_dump(mode='json') if assessment else None, 'call': call,
+        'search': {'events_examined': len(groups), 'events_ranked': ranked_count,
+                   'limit': MAX_CANDIDATES, 'novelty_verified': False,
+                   'candidates': [{'event_id': c['event_id'], 'revision_count': c['revision_count'],
+                                   'evidence_revisions': [e['revision'] for e in c['evidence']]}
+                                  for c in candidates]},
+    }
+
+
 def match_event(
     events: EventStore, publication: dict[str, Any], links: list[dict[str, Any]], settings: RoleSettings | None, *,
     model_factory: ChatModel | None = None,
@@ -236,59 +297,12 @@ def match_event(
     for row in current:
         if row['revision'] == revision:
             return row
-    groups: dict[str, list[dict[str, Any]]] = {}
-    for row in current:
-        groups.setdefault(row['event_id'], []).append(row)
-    earlier_editions = [row for row in current if row['publication']['id'] == publication['id']]
-    related = {row['event_id'] for row in earlier_editions}
     incoming_companies = companies([{'links': links}])
-    incoming_words = word_prefixes(publication['text'])
-    ranked = []
-    for event_id, members in groups.items():
-        overlap = max(len(incoming_words & word_prefixes(row['publication']['text'])) for row in members)
-        common = len(incoming_companies & companies(members))
-        if event_id in related or common or overlap:
-            ranked.append((event_id in related, overlap, common, members[-1]['decision_id'], event_id))
-    ranked.sort(reverse=True)
-    # shortcut: lexical and company overlap can miss paraphrases, calibrate retrieval on labeled news.
-    candidates: list[dict[str, Any]] = []
-    for *_, event_id in ranked[:MAX_CANDIDATES]:
-        members = groups[event_id]
-        material = [row for row in members if row['kind'] != 'repeat'] or members
-        prior = [row for row in earlier_editions if row['event_id'] == event_id]
-        evidence = {row['revision']: row for row in [material[0], *material[-2:], *prior[-1:]]}
-        candidates.append({'event_id': event_id, 'revision_count': len(members), 'evidence': [
-            {'revision': row['revision'], 'publication': model_publication(row['publication'])}
-            for row in evidence.values()
-        ]})
-
+    groups, earlier_editions, candidates, ranked_count = _event_candidates(current, publication, incoming_companies)
     assessment, call = (assess(model_publication(publication), candidates, settings, model_factory)
                         if candidates else (None, None))
-    target = assessment.event_id if assessment and assessment.match == 'same' else None
-    kind = 'unmatched'
-    if assessment and assessment.match == 'same':
-        kind = {'none': 'repeat', 'uncertain': 'uncertain_update'}.get(assessment.change or '', 'update')
-    elif assessment and assessment.match == 'uncertain':
-        kind = 'uncertain_match'
-    elif call and call['error']:
-        kind = 'model_error'
-    affected = incoming_companies | companies(earlier_editions)
-    if assessment and assessment.event_id:
-        affected |= companies(groups[assessment.event_id])
-    elif not affected and kind in {'uncertain_match', 'model_error'}:
-        affected = {company for candidate in candidates for company in companies(groups[candidate['event_id']])}
-    basis = event_basis(groups[target]) if target else None
-    details = {
-        'recorded_at': utc_now().isoformat(), 'event_id': target or uuid4().hex, 'kind': kind,
-        'basis_at': basis if basis or kind == 'repeat' else publication['published_at'],
-        'analysis_company_ids': sorted(affected) if kind != 'repeat' else [],
-        'assessment': assessment.model_dump(mode='json') if assessment else None, 'call': call,
-        'search': {'events_examined': len(groups), 'events_ranked': len(ranked),
-                   'limit': MAX_CANDIDATES, 'novelty_verified': False,
-                   'candidates': [{'event_id': c['event_id'], 'revision_count': c['revision_count'],
-                                   'evidence_revisions': [e['revision'] for e in c['evidence']]}
-                                  for c in candidates]},
-    }
+    details = _event_decision(publication['published_at'], groups, candidates, ranked_count,
+                              incoming_companies | companies(earlier_editions), assessment, call)
     with events.transaction(immediate=True):
         existing = events.last_decision_id()
         if existing != (current[-1]['decision_id'] if current else None):

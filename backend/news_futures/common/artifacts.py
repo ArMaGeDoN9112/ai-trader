@@ -29,15 +29,20 @@ def _publish_json(path: Path, value: object, *, replace: bool) -> None:
             path.hardlink_to(temporary)
 
 
+WINDOWS_RENAME_RETRY_ERRORS = (5, 32, 33)
+RENAME_RETRY_TIMEOUT = 0.5
+RENAME_RETRY_INTERVAL = 0.01
+
+
 def move_artifact(source: Path, target: Path, *, replace: bool = False) -> None:
     move = source.replace if replace else source.rename
-    deadline = monotonic() + 0.5
+    deadline = monotonic() + RENAME_RETRY_TIMEOUT
     while True:
         try:
             move(target)
             return
         except PermissionError as error:
             # A Windows reader can briefly deny renaming an open artifact or its directory.
-            if sys.platform != 'win32' or error.winerror not in (5, 32, 33) or monotonic() >= deadline:
+            if sys.platform != 'win32' or error.winerror not in WINDOWS_RENAME_RETRY_ERRORS or monotonic() >= deadline:
                 raise
-            sleep(0.01)
+            sleep(RENAME_RETRY_INTERVAL)

@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Set
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +12,7 @@ from news_futures.storage.contracts import EventStore, PublicationStore
 from news_futures.common.errors import Rejected, StorageError
 from news_futures.schemas.company import CompanyProposal
 from news_futures.dataflows.publications import TEST_SOURCE, utc_now
-from news_futures.trading.sizing import MAX_NEWS_AGE, MAX_PROPOSAL_AGE, fresh, size_entry
+from news_futures.trading.sizing import RiskPolicy, fresh, load_risk_policy, size_entry
 from news_futures.trading.terms import EntryReservation, RiskSnapshot
 
 
@@ -24,7 +24,7 @@ class Admission:
 
 def check_publication(
     events: EventStore, publications: PublicationStore, context: dict[str, Any],
-    proposal: CompanyProposal, formed_at: datetime,
+    proposal: CompanyProposal, formed_at: datetime, policy: RiskPolicy,
 ) -> datetime:
     latest = publications.latest_revision(proposal.publication_id)
     event = context['event']
@@ -51,9 +51,10 @@ def check_publication(
     received = datetime.fromisoformat(publication['received_at'])
     edited = datetime.fromisoformat(publication['edited_at']) if publication['edited_at'] else published
     now = utc_now()
-    if not fresh(formed_at, now, MAX_PROPOSAL_AGE):
+    max_proposal_age = timedelta(seconds=policy.max_proposal_age_seconds)
+    if not fresh(formed_at, now, max_proposal_age):
         raise Rejected('stale_or_future_proposal')
-    if ((proposal.action == 'enter' and not fresh(published, now, MAX_NEWS_AGE))
+    if ((proposal.action == 'enter' and not fresh(published, now, policy.max_news_age))
             or any(at.utcoffset() is None for at in (received, edited))
             or not published <= edited <= received <= formed_at):
         raise Rejected('stale_or_unverified_publication_time')
@@ -66,6 +67,7 @@ def reserve_entry(
     on_reserve: Callable[[EntryReservation, CompanyProposal, dict[str, Any]], None] | None = None,
 ) -> Admission:
     """Re-read risk data and reserve an entry. The callback records intent in the same transaction."""
+    policy = load_risk_policy()
     try:
         proposal, proposal_id, formed_at, context = read_approval(directory)
         if proposal.action != 'enter':
@@ -85,8 +87,8 @@ def reserve_entry(
             events.trades.require_available(account_id)
             # Hold the source lock through the reservation commit.
             publications.lock_writes()
-            now = check_publication(events, publications, context, proposal, formed_at)
-            reservation = size_entry(snapshot, context, proposal, proposal_id, now)
+            now = check_publication(events, publications, context, proposal, formed_at, policy)
+            reservation = size_entry(snapshot, context, proposal, proposal_id, now, policy)
             events.trades.reserve(reservation)
             if on_reserve is not None:
                 on_reserve(reservation, proposal, context)

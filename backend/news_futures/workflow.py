@@ -32,7 +32,7 @@ from news_futures.common.errors import RuntimeErrorInfo, Rejected, error_code
 from news_futures.schemas.company import OpenPosition
 from news_futures.schemas.contracts import RoleSettings, Settings
 from news_futures.dataflows.publications import TEST_SOURCE, publication_digest, utc_now
-from news_futures.trading.sizing import MAX_NEWS_AGE
+from news_futures.trading.sizing import load_risk_policy
 
 
 class Shutdown(Exception):
@@ -51,7 +51,7 @@ class SignalExpired(Exception):
 
 def signal_deadline(settings: RuntimeSettings, publication: dict[str, Any]) -> datetime:
     return min(datetime.fromisoformat(publication['received_at']) + timedelta(seconds=settings.signal_timeout_seconds),
-               datetime.fromisoformat(publication['published_at']) + MAX_NEWS_AGE)
+               datetime.fromisoformat(publication['published_at']) + load_risk_policy().max_news_age)
 
 
 class NewsState(TypedDict, total=False):

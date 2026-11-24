@@ -11,7 +11,7 @@ from typing import Any
 from news_futures.agents.routing import DecisionsSettings, RoutingModel
 from news_futures.dataflows.catalog import catalog_contracts
 from news_futures.config import RuntimeSettings, cycle_inputs, groq_models, role_models
-from news_futures.brokers.contracts import BrokerReader, MarketReading, SandboxBroker
+from news_futures.brokers.contracts import BrokerReader, MarketReading, ReadCandles, ReadComparison, ReadMarket, SandboxBroker
 from news_futures.llm_clients.contracts import AnalysisModels
 from news_futures.storage.contracts import EventStore, RuntimePublications, RuntimeStorage
 from news_futures.trading.account import BrokerAccount
@@ -125,6 +125,80 @@ class Runtime:
             archive.save_broker_status(status, last_confirmed)
             print(json.dumps(status, ensure_ascii=False), flush=True)
 
+    def _save_revision_inputs(
+        self, settings: RuntimeSettings, archive: RuntimePublications, directory: Path,
+        publication: dict[str, Any], result: dict[str, Any],
+    ) -> RuntimeSettings:
+        saved = self.operator.saved()
+        if saved.get('account_id') != settings.account_id:
+            saved = {}
+        models = saved.get('models')
+        aggregator: Aggregator = saved.get('aggregator', settings.chat_aggregator)
+        if aggregator == 'groq':
+            models = groq_models(settings) | saved.get('groq_models', {})
+        routing = RoutingModel.model_validate(saved['routing']) if 'routing' in saved else None
+        inputs = cycle_inputs(settings, models, aggregator=aggregator, routing=routing)
+        coordinator = settings.coordinator
+        if coordinator is not None and coordinator.aggregator != aggregator:
+            coordinator = coordinator.model_copy(update={'aggregator': aggregator, 'model': role_models(inputs)['analyst']})
+        previous = settings.model_copy(update={'chat_aggregator': aggregator, 'coordinator': coordinator})
+        directory.mkdir(parents=True, exist_ok=True)
+        replace_json(directory / 'runtime.json', previous.model_dump(mode='json'))
+        replace_json(directory / 'publication.json', publication)
+        for field, content in inputs.items():
+            (directory / f'{field}.json').write_bytes(content)
+        try:
+            futures_catalog = settings.futures_catalog.read_bytes()
+        except FileNotFoundError:
+            pass
+        else:
+            (directory / 'futures-catalog.json').write_bytes(futures_catalog)
+        result.update(inputs_saved=True, status='processing')
+        archive.save_result(result)
+        if self.on_controls is not None:
+            applied_routing = DecisionsSettings.model_validate_json(inputs['decisions'])
+            self.on_controls(models=role_models(inputs), aggregator=aggregator,
+                             routing=applied_routing.model_dump(include={'model', 'transport'}))
+        return previous
+
+    def _market_reads(
+        self, directory: Path, settings: RuntimeSettings,
+    ) -> tuple[dict[str, str], ReadMarket, ReadCandles, ReadComparison]:
+        catalog = (directory / 'catalog.json').read_bytes()
+        futures_path = directory / 'futures-catalog.json'
+        try:
+            contracts = catalog_contracts(catalog, futures_path.read_bytes())
+        except FileNotFoundError:
+            contracts = {}
+
+        def read_market(uid: str, seconds: float) -> MarketReading:
+            with self.read_limit(seconds):
+                return self.account.observe(catalog, uid, contracts[uid])
+
+        def read_candles(uid: str, start: datetime, end: datetime, seconds: float) -> list[MinuteCandle]:
+            with self.read_limit(seconds):
+                return self.account.reader(uid, contracts[uid]).read_candles(start, end)
+
+        def read_comparison(uid: str, start: datetime, end: datetime,
+                            seconds: float) -> dict[str, tuple[str, list[MinuteCandle]]]:
+            company = contracts[uid]
+            contract = listed_futures(json.loads(futures_path.read_bytes()))[uid]
+            with self.read_limit(seconds):
+                reader = self.account.reader(uid, company)
+                references = {'underlying': reader.resolve_share(contract['share_id']), 'IMOEX': IMOEX_UID}
+                sectors = SECTOR_INDEX_UIDS.keys() & set(contract['categories'])
+                sector = settings.sector_benchmarks.get(company)
+                if sector is None and len(sectors) == 1:
+                    sector = SECTOR_INDEX_UIDS[sectors.pop()]
+                if sector:
+                    references['sector'] = sector
+                return {'future': (uid, reader.read_candles(start, end))} | {
+                    key: (instrument, reader.read_reference_candles(instrument, start, end))
+                    for key, instrument in references.items()
+                }
+
+        return contracts, read_market, read_candles, read_comparison
+
     def process_revision(self, archive: RuntimePublications, publication: dict[str, Any],
                          result: dict[str, Any], *, historical: bool = False) -> None:
         if 'queue_wait_ms' not in result and 'processing_started_at' not in result:
@@ -154,69 +228,8 @@ class Runtime:
                 result.update(status='context_only', stage='event', reason=None, decision_id=recorded['decision_id'])
                 return
         if not result['inputs_saved']:
-            saved = self.operator.saved()
-            if saved.get('account_id') != settings.account_id:
-                saved = {}
-            models = saved.get('models')
-            aggregator: Aggregator = saved.get('aggregator', settings.chat_aggregator)
-            if aggregator == 'groq':
-                models = groq_models(settings) | saved.get('groq_models', {})
-            routing = RoutingModel.model_validate(saved['routing']) if 'routing' in saved else None
-            inputs = cycle_inputs(settings, models, aggregator=aggregator, routing=routing)
-            coordinator = settings.coordinator
-            if coordinator is not None and coordinator.aggregator != aggregator:
-                coordinator = coordinator.model_copy(update={'aggregator': aggregator, 'model': role_models(inputs)['analyst']})
-            previous = settings.model_copy(update={'chat_aggregator': aggregator, 'coordinator': coordinator})
-            directory.mkdir(parents=True, exist_ok=True)
-            replace_json(directory / 'runtime.json', previous.model_dump(mode='json'))
-            replace_json(directory / 'publication.json', publication)
-            for field, content in inputs.items():
-                (directory / f'{field}.json').write_bytes(content)
-            try:
-                futures_catalog = settings.futures_catalog.read_bytes()
-            except FileNotFoundError:
-                pass
-            else:
-                (directory / 'futures-catalog.json').write_bytes(futures_catalog)
-            result.update(inputs_saved=True, status='processing')
-            archive.save_result(result)
-            if self.on_controls is not None:
-                applied_routing = DecisionsSettings.model_validate_json(inputs['decisions'])
-                self.on_controls(models=role_models(inputs), aggregator=aggregator,
-                                 routing=applied_routing.model_dump(include={'model', 'transport'}))
-        catalog = (directory / 'catalog.json').read_bytes()
-        futures_path = directory / 'futures-catalog.json'
-        try:
-            contracts = catalog_contracts(catalog, futures_path.read_bytes())
-        except FileNotFoundError:
-            contracts = {}
-
-        def read_market(uid: str, seconds: float) -> MarketReading:
-            with self.read_limit(seconds):
-                return self.account.observe(catalog, uid, contracts[uid])
-
-        def read_candles(uid: str, start: datetime, end: datetime, seconds: float) -> list[MinuteCandle]:
-            with self.read_limit(seconds):
-                return self.account.reader(uid, contracts[uid]).read_candles(start, end)
-
-        def read_comparison(uid: str, start: datetime, end: datetime,
-                            seconds: float) -> dict[str, tuple[str, list[MinuteCandle]]]:
-            company = contracts[uid]
-            contract = listed_futures(json.loads(futures_path.read_bytes()))[uid]
-            with self.read_limit(seconds):
-                reader = self.account.reader(uid, company)
-                references = {'underlying': reader.resolve_share(contract['share_id']), 'IMOEX': IMOEX_UID}
-                sectors = SECTOR_INDEX_UIDS.keys() & set(contract['categories'])
-                sector = previous.sector_benchmarks.get(company)
-                if sector is None and len(sectors) == 1:
-                    sector = SECTOR_INDEX_UIDS[sectors.pop()]
-                if sector:
-                    references['sector'] = sector
-                return {'future': (uid, reader.read_candles(start, end))} | {
-                    key: (instrument, reader.read_reference_candles(instrument, start, end))
-                    for key, instrument in references.items()
-                }
-
+            previous = self._save_revision_inputs(settings, archive, directory, publication, result)
+        contracts, read_market, read_candles, read_comparison = self._market_reads(directory, previous)
         state = RevisionWorkflow(
             previous, directory, publication, result['revision'], contracts=contracts, read_market=read_market,
             current_position=lambda: self.position, stop=self.stop, models=self.models, storage=self.storage,

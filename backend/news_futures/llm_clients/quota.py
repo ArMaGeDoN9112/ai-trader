@@ -2,10 +2,13 @@ from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import json
+from math import isfinite
 from pathlib import Path
 from threading import Event
+from typing import cast
 
 import httpx
+from sqlalchemy import Connection
 
 from news_futures.common.paths import QUOTA_PATH
 from news_futures.storage.delivery import RevisionQueue
@@ -39,6 +42,49 @@ def request_counts(path: Path = QUOTA_PATH) -> dict[str, int]:
         """).mappings().one())
 
 
+def _reservation_time(db: Connection) -> datetime:
+    return cast(datetime, db.exec_driver_sql('SELECT clock_timestamp()').scalar_one())
+
+
+def _retry_delay(retry: str, reset: str | None, now: datetime) -> float:
+    if retry.isascii() and retry.isdigit():
+        delay = float(retry)
+        if not isfinite(delay):
+            raise httpx.RemoteProtocolError('Invalid Retry-After header')
+    else:
+        try:
+            retry_at = parsedate_to_datetime(retry)
+        except (ValueError, OverflowError):
+            raise httpx.RemoteProtocolError('Invalid Retry-After header') from None
+        if retry_at.tzinfo is None:
+            raise httpx.RemoteProtocolError('Invalid Retry-After header')
+        delay = (retry_at - now).total_seconds()
+    if reset is not None:
+        try:
+            stamp = float(reset)
+        except ValueError:
+            raise httpx.RemoteProtocolError('Invalid X-RateLimit-Reset header') from None
+        if not isfinite(stamp):
+            raise httpx.RemoteProtocolError('Invalid X-RateLimit-Reset header')
+        delay = stamp / (1000 if stamp > 1e11 else 1) - now.timestamp()
+    return max(1., delay)
+
+
+def _rate_limit(response: httpx.Response) -> tuple[float, bool]:
+    try:
+        retry = response.headers.get('Retry-After', '60')
+        reset = response.headers.get('X-RateLimit-Reset')
+        try:
+            metadata = json.loads(response.read()).get('error', {}).get('metadata', {})
+        except (ValueError, AttributeError):
+            metadata = {}
+        reset = reset or metadata.get('headers', {}).get('X-RateLimit-Reset')
+        return _retry_delay(retry, reset, datetime.now(timezone.utc)), 'day' in metadata.get('limit_source', '')
+    finally:
+        if not response.is_closed:
+            response.close()
+
+
 class OpenRouterQuota:
     def __init__(self, path: Path, stop: Event, lane: str = 'fresh', publications: Path | None = None,
                  revision: str | None = None):
@@ -55,12 +101,16 @@ class OpenRouterQuota:
                 CREATE INDEX IF NOT EXISTS requests_time ON requests(sent_at);
                 ALTER TABLE requests ADD COLUMN IF NOT EXISTS lane text NOT NULL DEFAULT 'fresh';
                 CREATE TABLE IF NOT EXISTS quota_limits (
-                    id int PRIMARY KEY, minute_limit int NOT NULL DEFAULT 20, history_minute int NOT NULL DEFAULT 10,
-                    fresh_day int NOT NULL DEFAULT 400, history_day int NOT NULL DEFAULT 600,
+                    id int PRIMARY KEY, minute_limit int NOT NULL, history_minute int NOT NULL,
+                    fresh_day int NOT NULL, history_day int NOT NULL,
                     version bigint NOT NULL DEFAULT 0, provider_reset timestamptz, daily_reset boolean DEFAULT false
                 );
-                INSERT INTO quota_limits (id) VALUES (1) ON CONFLICT DO NOTHING;
             """)
+            db.exec_driver_sql("""
+                INSERT INTO quota_limits (id, minute_limit, history_minute, fresh_day, history_day)
+                VALUES (1, %(minute_limit)s, %(history_minute)s, %(fresh_day)s, %(history_day)s)
+                ON CONFLICT DO NOTHING
+            """, DEFAULT_LIMITS)
 
     def configure(self, values: dict[str, int]) -> None:
         if (values.keys() != DEFAULT_LIMITS.keys() or any(type(v) != int or not 0 <= v <= 1000 for v in values.values())
@@ -70,15 +120,15 @@ class OpenRouterQuota:
         with connect(self.path) as db, transaction(db):
             lock_writes(db, self.path)
             db.exec_driver_sql("""
-                UPDATE quota_limits SET minute_limit=%s, history_minute=%s, fresh_day=%s, history_day=%s,
-                    version=version+1 WHERE id=1
-            """, tuple(values[k] for k in DEFAULT_LIMITS))
+                UPDATE quota_limits SET minute_limit=%(minute_limit)s, history_minute=%(history_minute)s,
+                    fresh_day=%(fresh_day)s, history_day=%(history_day)s, version=version+1 WHERE id=1
+            """, values)
 
     def reserve(self) -> float:
         blocked = None
         with connect(self.path) as db, transaction(db):
             lock_writes(db, self.path)
-            now = db.exec_driver_sql('SELECT clock_timestamp()').scalar_one()
+            now = _reservation_time(db)
             limits = db.exec_driver_sql('SELECT * FROM quota_limits').mappings().one()
             day = now.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
             minute = now - timedelta(minutes=1)
@@ -124,29 +174,16 @@ class OpenRouterQuota:
             response = send()
             if response.status_code != 429:
                 return response
-            retry = response.headers.get('Retry-After', '60')
-            reset = response.headers.get('X-RateLimit-Reset')
-            try:
-                metadata = json.loads(response.read()).get('error', {}).get('metadata', {})
-            except (ValueError, AttributeError):
-                metadata = {}
-            reset = reset or metadata.get('headers', {}).get('X-RateLimit-Reset')
-            if not response.is_closed:
-                response.close()
-            if retry.isdigit():
-                delay = max(1, int(retry))
-            else:
-                delay = max(1, (parsedate_to_datetime(retry) - datetime.now(timezone.utc)).total_seconds())
-            if reset is not None:
-                stamp = float(reset)
-                delay = max(1, stamp / (1000 if stamp > 1e11 else 1) - datetime.now(timezone.utc).timestamp())
+            delay, daily = _rate_limit(response)
             if self.revision:
                 with connect(self.path) as db, transaction(db):
                     lock_writes(db, self.path)
                     db.exec_driver_sql("""
-                        UPDATE quota_limits SET provider_reset=greatest(provider_reset, now()+%s * interval '1 second'),
-                            daily_reset=%s WHERE id=1
-                    """, (delay, 'day' in metadata.get('limit_source', '')))
+                        WITH incoming AS (SELECT now() + %s * interval '1 second' AS reset_at)
+                        UPDATE quota_limits SET provider_reset=incoming.reset_at, daily_reset=%s
+                        FROM incoming
+                        WHERE id=1 AND (provider_reset IS NULL OR provider_reset < incoming.reset_at)
+                    """, (delay, daily))
                 delay = 0
         raise InterruptedError('runtime_stopped')
 

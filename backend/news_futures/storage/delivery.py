@@ -11,19 +11,22 @@ from news_futures.dataflows.publications import TEST_SOURCE, utc_now
 from news_futures.common.paths import QUOTA_PATH
 from news_futures.storage.database import has_table, lock_key, read_archive, schema_name, transaction
 from news_futures.storage.publications import Archive, QUEUE_QUERY
-from news_futures.trading.sizing import MAX_NEWS_AGE
+from news_futures.trading.sizing import load_risk_policy
 
 
 LANES = ('fresh', 'history')
-ROUTED = f"""
-    SELECT queue.*, CASE WHEN delivery='running' THEN lane
-        WHEN lane='history' OR historical=1 OR publication::json->>'source'='{TEST_SOURCE}'
-        OR coalesce((result::json->>'deadline_at')::timestamptz, least(
-            (queue.publication::json->>'published_at')::timestamptz + interval '{MAX_NEWS_AGE.total_seconds()} seconds',
-            (queue.publication::json->>'received_at')::timestamptz + timeout_seconds * interval '1 second'
-        )) <= now() THEN 'history' ELSE 'fresh' END AS target
-    FROM ({QUEUE_QUERY}) queue CROSS JOIN queue_controls
-"""
+
+
+def _routed_query() -> str:
+    return f"""
+        SELECT queue.*, CASE WHEN delivery='running' THEN lane
+            WHEN lane='history' OR historical=1 OR publication::json->>'source'='{TEST_SOURCE}'
+            OR coalesce((result::json->>'deadline_at')::timestamptz, least(
+                (queue.publication::json->>'published_at')::timestamptz + interval '{load_risk_policy().max_news_age_seconds} seconds',
+                (queue.publication::json->>'received_at')::timestamptz + timeout_seconds * interval '1 second'
+            )) <= now() THEN 'history' ELSE 'fresh' END AS target
+        FROM ({QUEUE_QUERY}) queue CROSS JOIN queue_controls
+    """
 
 
 def _queue_paused(db: Connection) -> bool:
@@ -36,13 +39,13 @@ def _queue_lanes(db: Connection) -> dict[str, dict[str, Any]]:
             count(revision) FILTER (WHERE delivery='running') AS active
         FROM (SELECT 'fresh' AS name, fresh AS slots FROM queue_controls UNION ALL
               SELECT 'history', history FROM queue_controls) controls
-        LEFT JOIN ({ROUTED}) q ON q.target=name GROUP BY name, slots
+        LEFT JOIN ({_routed_query()}) q ON q.target=name GROUP BY name, slots
     """).mappings()}
 
 
 def _queue_page(db: Connection, after: int, limit: int) -> list[dict[str, Any]]:
     return [dict(row) for row in db.exec_driver_sql(f"""
-        SELECT * FROM ({ROUTED}) q WHERE ordinal > %s ORDER BY ordinal LIMIT %s
+        SELECT * FROM ({_routed_query()}) q WHERE ordinal > %s ORDER BY ordinal LIMIT %s
     """, (after, limit)).mappings()]
 
 
@@ -98,7 +101,7 @@ class RevisionQueue:
                 if slots <= occupied:
                     continue
                 rows = db.exec_driver_sql(f"""
-                    SELECT revision FROM ({ROUTED}) q WHERE target=%s AND delivery!='running' AND
+                    SELECT revision FROM ({_routed_query()}) q WHERE target=%s AND delivery!='running' AND
                         (available_at<=now() OR (delivery='quota' AND quota_version <
                           (SELECT version FROM {schema_name(QUOTA_PATH)}.quota_limits)))
                     ORDER BY (delivery='quota') DESC, ordinal LIMIT %s
@@ -119,7 +122,7 @@ class RevisionQueue:
             self._archive.lock_writes()
             if db.exec_driver_sql('SELECT pg_try_advisory_xact_lock(%s)', (lock_key(self._archive.path, run_id),)).scalar_one():
                 return None
-            row = db.exec_driver_sql(f'SELECT * FROM ({ROUTED}) q WHERE revision=%s AND delivery_token=%s',
+            row = db.exec_driver_sql(f'SELECT * FROM ({_routed_query()}) q WHERE revision=%s AND delivery_token=%s',
                                      (revision, token)).mappings().first()
             if not row or row['delivery'] != 'sent':
                 return None
@@ -262,7 +265,7 @@ class RevisionQueue:
     def has_dispatchable_work(self) -> bool:
         db = self._archive.db
         remaining = db.exec_driver_sql(f"""
-            SELECT EXISTS (SELECT 1 FROM ({ROUTED}) q CROSS JOIN queue_controls
+            SELECT EXISTS (SELECT 1 FROM ({_routed_query()}) q CROSS JOIN queue_controls
                 WHERE delivery='running' OR ((CASE target WHEN 'fresh' THEN fresh ELSE history END)>0
                     AND (delivery='sent' OR available_at<=now())))
         """).scalar_one()

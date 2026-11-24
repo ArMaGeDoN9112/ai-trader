@@ -1,6 +1,7 @@
 """Run the application in the child process owned by the operator panel."""
 
 import asyncio
+from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
 import json
 import os
@@ -9,6 +10,15 @@ from threading import Thread
 
 
 FAILURES = {'configuration', 'directory', 'directory_busy', 'broker', 'sources', 'worker'}
+
+
+def _wait_for_stop(channel: int, cancel: Callable[[], object]) -> None:
+    # The control pipe closes on stop and if the panel process disappears.
+    os.read(channel, 1)
+    try:
+        cancel()
+    except RuntimeError:
+        pass
 
 
 def worker_main(run_id: str) -> int:
@@ -37,15 +47,8 @@ def worker_main(run_id: str) -> int:
         ))
         loop = asyncio.get_running_loop()
 
-        def wait_for_stop() -> None:
-            # The control pipe closes on stop and if the panel process disappears.
-            os.read(sys.stdin.fileno(), 1)
-            try:
-                loop.call_soon_threadsafe(task.cancel)
-            except RuntimeError:
-                pass
-
-        Thread(target=wait_for_stop, daemon=True).start()
+        Thread(target=_wait_for_stop, args=(sys.stdin.fileno(), lambda: loop.call_soon_threadsafe(task.cancel)),
+               daemon=True).start()
         try:
             return await task
         except asyncio.CancelledError:

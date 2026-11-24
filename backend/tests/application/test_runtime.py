@@ -427,11 +427,7 @@ class RuntimeAcceptance(RiskFixture):
     def analyst_answer(self, proposal: dict[str, Any]) -> dict[str, Any]:
         return self.tool_call('AnalystAnswer', {'proposal': proposal, 'missing_data': []})
 
-    def test_analysis_delegates_and_publishes_a_reviewed_candidate_without_execution(self) -> None:
-        from news_futures.trading.approval import read_approval
-        from news_futures.agents.analysis import TEAM_DIRECTORY
-        from news_futures.common.errors import Rejected
-
+    def reviewed_candidate(self) -> tuple[Publication, ScriptedEndpoint]:
         self.sandbox()
         incoming = self.news(self.market, 'SBER опубликовал повышенный прогноз.')
 
@@ -452,10 +448,11 @@ class RuntimeAcceptance(RiskFixture):
             follow_up,
             review(),
         )
+        return incoming, endpoint
+
+    def test_analysis_delegates_and_revises_the_proposal_after_critic_feedback(self) -> None:
+        incoming, endpoint = self.reviewed_candidate()
         report = self.report(incoming)
-        self.assertEqual(report['result']['mode'], 'sandbox')
-        self.assertEqual(report['result']['status'], 'candidate')
-        self.assertEqual(report['result']['critic_status'], 'approved')
         calls = report['agent']['calls']
         self.assertEqual([call['kind'] for call in calls], [
             'coordinator', 'analyst', 'get_company_news', 'analyst', 'get_market_context',
@@ -466,13 +463,6 @@ class RuntimeAcceptance(RiskFixture):
         self.assertEqual(calls[1]['provider'], 'TestProvider')
         self.assertEqual(calls[2]['arguments'], {'company_id': 'sber'})
         self.assertEqual(calls[4]['arguments'], {'contract_id': self.contract_id})
-        decision_dir = self.root / 'decisions' / incoming.revision_key()
-        observation_id = calls[4]['output']['observation_id']
-        self.assertEqual(calls[6]['input']['context']['candidates'][0]['market_observation_id'], observation_id)
-        self.assertEqual(calls[8]['input']['context']['candidates'][0]['market_observation_id'], observation_id)
-        self.assertTrue((decision_dir / 'market' / f'{observation_id}.json').is_file())
-        candidate_path, = (decision_dir / 'candidates').glob('*.json')
-        self.assertEqual(json.loads(candidate_path.read_bytes())['observation_id'], observation_id)
         self.assertEqual([tool['function']['name'] for tool in endpoint.requests[2]['tools']],
                          ['AnalystAnswer', 'get_market_context', 'get_market_reaction',
                           'get_event_versions', 'compare_market', 'get_upcoming_events'])
@@ -485,9 +475,6 @@ class RuntimeAcceptance(RiskFixture):
                          ('tool', 'call-get_market_context'))
         self.assertEqual([call['handoff_to'] for call in calls if 'handoff_to' in call],
                          ['analyst', 'critic', 'analyst', 'critic'])
-        proposals = [call['output'] for call in calls if call.get('handoff_to') == 'critic']
-        self.assertNotEqual(proposals[0]['id'], proposals[1]['id'])
-        self.assertEqual(report['result']['proposal']['id'], proposals[1]['id'])
         self.assertEqual([request['model'] for request in endpoint.requests], [
             'test/analyst', 'test/analyst', 'test/analyst', 'test/analyst', 'test/critic', 'test/analyst', 'test/critic',
         ])
@@ -505,7 +492,28 @@ class RuntimeAcceptance(RiskFixture):
         self.assertEqual(view['critic_status'], 'approved')
         self.assertTrue(any(step['kind'] == 'analyst' and step['output']['handoff_to'] == 'critic'
                             for step in view['steps'] if step['output'] and 'handoff_to' in step['output']))
-        self.write_broker.assert_not_called()
+
+    def test_analysis_persists_the_reviewed_candidate_and_validates_its_evidence(self) -> None:
+        from news_futures.trading.approval import read_approval
+        from news_futures.agents.analysis import TEAM_DIRECTORY
+        from news_futures.common.errors import Rejected
+
+        incoming, _ = self.reviewed_candidate()
+        report = self.report(incoming)
+        self.assertEqual(report['result']['mode'], 'sandbox')
+        self.assertEqual(report['result']['status'], 'candidate')
+        self.assertEqual(report['result']['critic_status'], 'approved')
+        calls = report['agent']['calls']
+        decision_dir = self.root / 'decisions' / incoming.revision_key()
+        observation_id = calls[4]['output']['observation_id']
+        self.assertEqual(calls[6]['input']['context']['candidates'][0]['market_observation_id'], observation_id)
+        self.assertEqual(calls[8]['input']['context']['candidates'][0]['market_observation_id'], observation_id)
+        self.assertTrue((decision_dir / 'market' / f'{observation_id}.json').is_file())
+        candidate_path, = (decision_dir / 'candidates').glob('*.json')
+        self.assertEqual(json.loads(candidate_path.read_bytes())['observation_id'], observation_id)
+        proposals = [call['output'] for call in calls if call.get('handoff_to') == 'critic']
+        self.assertNotEqual(proposals[0]['id'], proposals[1]['id'])
+        self.assertEqual(report['result']['proposal']['id'], proposals[1]['id'])
         directory = self.root / 'decisions' / incoming.revision_key() / TEAM_DIRECTORY
         proposal, identity, _, context = read_approval(directory)
         self.assertEqual((identity, proposal.entry_price, context['account']['id']),
@@ -524,6 +532,11 @@ class RuntimeAcceptance(RiskFixture):
         trace_path.write_text(json.dumps(trace), encoding='utf-8')
         with self.assertRaisesRegex(Rejected, 'proposal_not_reviewed'):
             read_approval(directory)
+
+    def test_analysis_does_not_execute_a_reviewed_candidate(self) -> None:
+        incoming, _ = self.reviewed_candidate()
+        self.assertEqual(self.report(incoming)['result']['status'], 'candidate')
+        self.write_broker.assert_not_called()
 
     def test_expired_queue_item_records_event_without_selecting_contract(self) -> None:
         incoming = self.news(self.market, 'SBER опубликовал прогноз.')

@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta
 from decimal import Decimal
 from fractions import Fraction
+from functools import cache
 from typing import Any
 from uuid import uuid4
 
@@ -22,11 +23,14 @@ class RiskPolicy(Contract):
     max_planned_risk_rub: Decimal = Field(gt=0)
     max_leverage: Decimal = Field(gt=0)
 
+    @property
+    def max_news_age(self) -> timedelta:
+        return timedelta(seconds=self.max_news_age_seconds)
 
-POLICY = RiskPolicy.model_validate_json((PACKAGE / 'defaults/risk-policy.json').read_bytes())
-MAX_NEWS_AGE = timedelta(seconds=POLICY.max_news_age_seconds)
-MAX_PROPOSAL_AGE = timedelta(seconds=POLICY.max_proposal_age_seconds)
-MAX_RISK_DATA_AGE = timedelta(seconds=POLICY.max_risk_data_age_seconds)
+
+@cache
+def load_risk_policy() -> RiskPolicy:
+    return RiskPolicy.model_validate_json((PACKAGE / 'defaults/risk-policy.json').read_bytes())
 
 
 def fresh(at: datetime, now: datetime, limit: timedelta) -> bool:
@@ -35,10 +39,11 @@ def fresh(at: datetime, now: datetime, limit: timedelta) -> bool:
 
 def size_entry(
     snapshot: RiskSnapshot, context: dict[str, Any], proposal: CompanyProposal,
-    proposal_id: str, now: datetime,
+    proposal_id: str, now: datetime, policy: RiskPolicy,
 ) -> EntryReservation:
     contract = snapshot.contract
-    if not all(fresh(at, now, MAX_RISK_DATA_AGE) for at in (
+    max_age = timedelta(seconds=policy.max_risk_data_age_seconds)
+    if not all(fresh(at, now, max_age) for at in (
         snapshot.account_observed_at, contract.observed_at, contract.quote_at,
     )):
         raise Rejected('stale_or_future_risk_data')
@@ -80,8 +85,8 @@ def size_entry(
     exposure = exposure_ticks * tick_value_per_lot
     margin = contract.margin_per_lot_buy if side == 'long' else contract.margin_per_lot_sell
     limits = {
-        'risk_budget_exceeded': Fraction(POLICY.max_planned_risk_rub) // risk,
-        'leverage_limit_exceeded': Fraction(POLICY.max_leverage) * Fraction(snapshot.equity) // exposure,
+        'risk_budget_exceeded': Fraction(policy.max_planned_risk_rub) // risk,
+        'leverage_limit_exceeded': Fraction(policy.max_leverage) * Fraction(snapshot.equity) // exposure,
         'insufficient_margin': Fraction(snapshot.available_margin) // Fraction(margin),
     }
     lots = min(limits.values())

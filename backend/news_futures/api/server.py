@@ -173,25 +173,56 @@ def create_app(operator: Operator, host: str) -> FastAPI:
             raise HTTPException(403, 'forbidden')
 
     reads = APIRouter(prefix='/api', dependencies=[Depends(require_session)])
+    commands = APIRouter(prefix='/api', dependencies=[Depends(require_no_query)])
+    _register_worker_routes(operator, reads, commands)
+    _register_news_routes(operator, reads, commands)
+    _register_queue_routes(operator, reads, commands)
+    app.include_router(reads)
+    app.include_router(commands)
+    app.include_router(_frontend_routes(operator))
+    return app
 
-    @contextmanager
-    def read_errors(unavailable: str = 'archive_unavailable') -> Iterator[None]:
-        try:
-            yield
-        except (SQLAlchemyError, httpx.HTTPError, OSError, ValueError, KeyError, TypeError) as error:
-            raise HTTPException(503, unavailable) from error
 
-    def query_value(request: Request, key: str) -> str:
-        return parse_qs(request.url.query).get(key, [''])[0]
+@contextmanager
+def _read_errors(unavailable: str = 'archive_unavailable') -> Iterator[None]:
+    try:
+        yield
+    except (SQLAlchemyError, httpx.HTTPError, OSError, ValueError, KeyError, TypeError) as error:
+        raise HTTPException(503, unavailable) from error
+
+
+def _query_value(request: Request, key: str) -> str:
+    return parse_qs(request.url.query).get(key, [''])[0]
+
+
+def _command_result(code: int, result: str) -> JSONResponse:
+    return JSONResponse({'result': result}, status_code=code)
+
+
+async def _read_json(request: Request) -> dict[str, Any]:
+    lengths = request.headers.getlist('Content-Length')
+    mime = request.headers.get('Content-Type', '').partition(';')[0].strip().lower()
+    if (len(lengths) != 1 or not 0 < int(lengths[0]) <= 32768
+            or 'Transfer-Encoding' in request.headers or mime != 'application/json'):
+        raise ValueError
+    with fail_after(5):
+        body = json.loads(await request.body())
+    if not isinstance(body, dict):
+        raise ValueError
+    return body
+
+
+def _register_worker_routes(operator: Operator, reads: APIRouter, commands: APIRouter) -> None:
+    worker = operator.worker
 
     @reads.get('/overview')
     def overview() -> JSONResponse:
-        with read_errors():
+        with _read_errors():
             return JSONResponse(worker.overview())
 
     @reads.get('/account-balance')
     def account_balance() -> JSONResponse:
-        with read_errors('balance_unavailable'):
+        with _read_errors('balance_unavailable'):
             return JSONResponse(operator.account_balance())
 
     @reads.get('/llm-health')
@@ -200,39 +231,102 @@ def create_app(operator: Operator, host: str) -> FastAPI:
 
     @reads.get('/tickers')
     def tickers() -> JSONResponse:
-        with read_errors('market_unavailable'):
+        with _read_errors('market_unavailable'):
             return JSONResponse(operator.market_tickers())
+
+    @reads.get('/controls')
+    def controls() -> JSONResponse:
+        with _read_errors():
+            return JSONResponse(worker.controls())
+
+    @commands.post('/start')
+    def start_worker() -> JSONResponse:
+        return _command_result(*worker.request('start'))
+
+    @commands.post('/stop')
+    def stop_worker() -> JSONResponse:
+        return _command_result(*worker.request('stop'))
+
+    @commands.post('/restart')
+    def restart_worker() -> JSONResponse:
+        return _command_result(*worker.request('restart'))
+
+    async def configure_worker(action: str, request: Request) -> JSONResponse:
+        try:
+            body = await _read_json(request)
+            code, result = await run_in_threadpool(worker.configure, action, body)
+        except (ValueError, TimeoutError) as error:
+            raise HTTPException(400, 'invalid_request') from error
+        except (OSError, SQLAlchemyError) as error:
+            raise HTTPException(503, 'settings_unavailable') from error
+        return _command_result(code, result)
+
+    @commands.post('/pause')
+    async def pause(request: Request) -> JSONResponse:
+        return await configure_worker('pause', request)
+
+    @commands.post('/close')
+    async def close_position(request: Request) -> JSONResponse:
+        return await configure_worker('close', request)
+
+    @commands.post('/settings')
+    async def save_settings(request: Request) -> JSONResponse:
+        return await configure_worker('settings', request)
+
+
+def _register_news_routes(operator: Operator, reads: APIRouter, commands: APIRouter) -> None:
+    worker = operator.worker
 
     @reads.get('/news')
     def news(request: Request) -> JSONResponse:
-        with read_errors():
-            value = operator.news_queries.feed(worker.profile, query_value(request, 'company'))
+        with _read_errors():
+            value = operator.news_queries.feed(worker.profile, _query_value(request, 'company'))
             return JSONResponse(visible(value))
 
     @reads.get('/trace')
     def trace(request: Request) -> JSONResponse:
-        with read_errors():
-            value = operator.news_queries.trace(worker.profile['account_id'], query_value(request, 'revision'))
+        with _read_errors():
+            value = operator.news_queries.trace(worker.profile['account_id'], _query_value(request, 'revision'))
         if value is None:
             raise HTTPException(404)
         return JSONResponse(value)
 
     @reads.get('/trades')
     def trades(request: Request) -> JSONResponse:
-        with read_errors():
-            value = trades_view(worker.directory, worker.profile['account_id'], query_value(request, 'cycle'))
+        with _read_errors():
+            value = trades_view(worker.directory, worker.profile['account_id'], _query_value(request, 'cycle'))
         if value is None:
             raise HTTPException(404)
         return JSONResponse(value)
 
+    @reads.get('/testing')
+    def testing() -> JSONResponse:
+        with _read_errors():
+            return JSONResponse(visible(operator.news_queries.testing()))
+
+    @commands.post('/testing')
+    async def submit_test_news(request: Request) -> JSONResponse:
+        try:
+            body = await _read_json(request)
+            revision = await run_in_threadpool(enqueue_test_news, worker.directory, body)
+        except (ValueError, TimeoutError) as error:
+            raise HTTPException(400, 'invalid_test_news') from error
+        except (OSError, SQLAlchemyError) as error:
+            raise HTTPException(503, 'archive_unavailable') from error
+        return JSONResponse({'result': 'test_news_queued', 'revision': revision}, status_code=202)
+
+
+def _register_queue_routes(operator: Operator, reads: APIRouter, commands: APIRouter) -> None:
+    worker = operator.worker
+
     @reads.get('/queue/history')
     def queue_history(before: int | None = None) -> JSONResponse:
-        with read_errors():
+        with _read_errors():
             return JSONResponse(visible(operator.news_queries.history(before)))
 
     @reads.get('/queue')
     def queue(after: int = 0) -> JSONResponse:
-        with read_errors():
+        with _read_errors():
             quota = request_counts()
             snapshot = RevisionQueue.snapshot(worker.directory / 'publications', after)
             items = []
@@ -247,73 +341,10 @@ def create_app(operator: Operator, host: str) -> FastAPI:
             return JSONResponse(visible({'paused': snapshot.paused, 'lanes': snapshot.lanes, 'stats': snapshot.stats,
                                          'quota': quota, 'items': items, 'next': snapshot.next}))
 
-    @reads.get('/testing')
-    def testing() -> JSONResponse:
-        with read_errors():
-            return JSONResponse(visible(operator.news_queries.testing()))
-
-    @reads.get('/controls')
-    def controls() -> JSONResponse:
-        with read_errors():
-            return JSONResponse(worker.controls())
-
-    app.include_router(reads)
-
-    commands = APIRouter(prefix='/api', dependencies=[Depends(require_no_query)])
-
-    def command_result(code: int, result: str) -> JSONResponse:
-        return JSONResponse({'result': result}, status_code=code)
-
-    @commands.post('/start')
-    def start_worker() -> JSONResponse:
-        return command_result(*worker.request('start'))
-
-    @commands.post('/stop')
-    def stop_worker() -> JSONResponse:
-        return command_result(*worker.request('stop'))
-
-    @commands.post('/restart')
-    def restart_worker() -> JSONResponse:
-        return command_result(*worker.request('restart'))
-
-    async def read_json(request: Request) -> dict[str, Any]:
-        lengths = request.headers.getlist('Content-Length')
-        mime = request.headers.get('Content-Type', '').partition(';')[0].strip().lower()
-        if (len(lengths) != 1 or not 0 < int(lengths[0]) <= 32768
-                or 'Transfer-Encoding' in request.headers or mime != 'application/json'):
-            raise ValueError
-        with fail_after(5):
-            body = json.loads(await request.body())
-        if not isinstance(body, dict):
-            raise ValueError
-        return body
-
-    async def configure_worker(action: str, request: Request) -> JSONResponse:
-        try:
-            body = await read_json(request)
-            code, result = await run_in_threadpool(worker.configure, action, body)
-        except (ValueError, TimeoutError) as error:
-            raise HTTPException(400, 'invalid_request') from error
-        except (OSError, SQLAlchemyError) as error:
-            raise HTTPException(503, 'settings_unavailable') from error
-        return command_result(code, result)
-
-    @commands.post('/pause')
-    async def pause(request: Request) -> JSONResponse:
-        return await configure_worker('pause', request)
-
-    @commands.post('/close')
-    async def close_position(request: Request) -> JSONResponse:
-        return await configure_worker('close', request)
-
-    @commands.post('/settings')
-    async def save_settings(request: Request) -> JSONResponse:
-        return await configure_worker('settings', request)
-
     @commands.post('/queue/pause')
     async def pause_queue(request: Request) -> JSONResponse:
         try:
-            body = await read_json(request)
+            body = await _read_json(request)
             if set(body) != {'paused'} or type(body['paused']) is not bool:
                 raise ValueError
         except (ValueError, TimeoutError) as error:
@@ -324,14 +355,14 @@ def create_app(operator: Operator, host: str) -> FastAPI:
                 archive.initialize_runtime()
                 RevisionQueue(archive).set_paused(body['paused'])
 
-        with read_errors():
+        with _read_errors():
             await run_in_threadpool(save)
-        return command_result(200, 'queue_paused' if body['paused'] else 'queue_resumed')
+        return _command_result(200, 'queue_paused' if body['paused'] else 'queue_resumed')
 
     @commands.post('/queue/slots')
     async def queue_slots(request: Request) -> JSONResponse:
         try:
-            body = await read_json(request)
+            body = await _read_json(request)
             if (set(body) != {'lane', 'slots'} or body['lane'] not in LANES
                     or type(body['slots']) != int or not 0 <= body['slots'] <= 6):
                 raise ValueError
@@ -343,9 +374,9 @@ def create_app(operator: Operator, host: str) -> FastAPI:
                 archive.initialize_runtime()
                 RevisionQueue(archive).set_slots(body['lane'], body['slots'])
 
-        with read_errors():
+        with _read_errors():
             await run_in_threadpool(save)
-        return command_result(200, 'settings_saved')
+        return _command_result(200, 'settings_saved')
 
     @commands.post('/queue/quota')
     async def queue_quota(request: Request) -> JSONResponse:
@@ -353,19 +384,19 @@ def create_app(operator: Operator, host: str) -> FastAPI:
             OpenRouterQuota(QUOTA_PATH, Event()).configure(values)
 
         try:
-            values = await read_json(request)
+            values = await _read_json(request)
             await run_in_threadpool(save, values)
         except (ValueError, TimeoutError) as error:
             raise HTTPException(400, 'invalid_quota') from error
         except SQLAlchemyError as error:
             raise HTTPException(503, 'archive_unavailable') from error
-        return command_result(200, 'settings_saved')
+        return _command_result(200, 'settings_saved')
 
     @commands.post('/queue/retry')
     @commands.post('/queue/remove')
     async def remove_from_queue(request: Request) -> JSONResponse:
         try:
-            body = await read_json(request)
+            body = await _read_json(request)
             if set(body) != {'revision'} or not isinstance(body['revision'], str) or not re.fullmatch('[a-f0-9]{64}', body['revision']):
                 raise ValueError
         except (ValueError, TimeoutError) as error:
@@ -378,22 +409,13 @@ def create_app(operator: Operator, host: str) -> FastAPI:
                     return RevisionQueue(archive).manual_retry(body['revision'])
                 return RevisionQueue(archive).cancel(body['revision'])
 
-        with read_errors():
+        with _read_errors():
             removed = await run_in_threadpool(remove)
-        return command_result(200, 'queue_retried' if request.url.path.endswith('/retry') else 'queue_removed') if removed else command_result(409, 'queue_changed')
+        return _command_result(200, 'queue_retried' if request.url.path.endswith('/retry') else 'queue_removed') if removed else _command_result(409, 'queue_changed')
 
-    @commands.post('/testing')
-    async def submit_test_news(request: Request) -> JSONResponse:
-        try:
-            body = await read_json(request)
-            revision = await run_in_threadpool(enqueue_test_news, worker.directory, body)
-        except (ValueError, TimeoutError) as error:
-            raise HTTPException(400, 'invalid_test_news') from error
-        except (OSError, SQLAlchemyError) as error:
-            raise HTTPException(503, 'archive_unavailable') from error
-        return JSONResponse({'result': 'test_news_queued', 'revision': revision}, status_code=202)
 
-    app.include_router(commands)
+def _frontend_routes(operator: Operator) -> APIRouter:
+    router = APIRouter()
 
     def frontend_file(path: str, mime: str) -> Response:
         root = operator.frontend
@@ -407,22 +429,22 @@ def create_app(operator: Operator, host: str) -> FastAPI:
         except FileNotFoundError as error:
             raise HTTPException(404) from error
 
-    @app.get('/')
+    @router.get('/')
     def home() -> Response:
         return frontend_file('index.html', 'text/html')
 
-    @app.get('/index.html')
+    @router.get('/index.html')
     def index_html() -> Response:
         return frontend_file('index.html', 'text/html')
 
-    @app.get('/assets/{name}')
+    @router.get('/assets/{name}')
     def asset_file(name: str) -> Response:
         if not re.fullmatch(r'[a-zA-Z0-9_.-]+\.(js|css)', name):
             raise HTTPException(404)
         mime = 'text/css' if name.endswith('.css') else 'text/javascript'
         return frontend_file(f'assets/{name}', mime)
 
-    return app
+    return router
 
 
 def serve_operator(config: Path, port: int, bind: str, *, frontend: Path | None = None) -> int:

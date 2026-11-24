@@ -13,7 +13,7 @@ from threading import Thread
 import time
 from typing import Any
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.request import urlopen
 from uuid import uuid4
 
@@ -26,6 +26,7 @@ from news_futures.agents.analysis import TEAM_DIRECTORY
 from news_futures.api.server import Operator, create_app
 from news_futures.api.settings import Preferences
 from news_futures.api.supervisor import Worker
+from news_futures.api.worker import _wait_for_stop
 from news_futures.storage.database import connect as database_connect
 from news_futures.storage.database import transaction
 from news_futures.storage.events import EventArchive
@@ -91,6 +92,16 @@ time.sleep(0.25)
 with (directory / 'stops').open('a') as stops:
     stops.write(run_id + '\\n')
 """
+
+
+class WorkerControlTest(unittest.TestCase):
+    def test_closing_parent_pipe_cancels_runtime(self) -> None:
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        os.close(writer)
+        cancel = Mock()
+        _wait_for_stop(reader, cancel)
+        cancel.assert_called_once_with()
 
 
 class ServiceHealthTest(unittest.TestCase):
@@ -284,7 +295,12 @@ class OperatorTest(unittest.TestCase):
 
     def test_commands_require_a_local_session_and_same_origin(self) -> None:
         session = {'X-Operator-Session': self.session}
-        self.assertEqual(self.request('GET', '/api/overview')[0], 403)
+        for path in ('/api/overview', '/api/news', '/api/queue'):
+            with self.subTest(path=path):
+                self.assertEqual(self.request('GET', path)[0], 403)
+        self.assertEqual(self.request('POST', '/api/queue/pause', Origin=self.origin, body={'paused': True})[0], 403)
+        self.assertEqual(self.request('POST', '/api/queue/pause?ignored=1', Origin=self.origin,
+                                      body={'paused': True}, **session)[0], 404)
         self.assertEqual(self.request('POST', '/api/start', Origin=self.origin)[0], 403)
         self.assertEqual(self.request('POST', '/api/start', Origin='https://example.org', **session)[0], 403)
         self.assertEqual(self.request('POST', '/api/start', **session)[0], 403)
@@ -744,263 +760,301 @@ class OperatorTest(unittest.TestCase):
                 evaluate(f'document.querySelector("#ticker-search").value = {json.dumps(ticker)};'
                          'document.querySelector("#ticker-form").requestSubmit()')
 
-            cdp('Emulation.setDeviceMetricsOverride', width=1440, height=1024, deviceScaleFactor=1, mobile=False)
-            cdp('Page.navigate', url=self.origin)
-            expect('Array.from(document.querySelectorAll(".metric")).some(tile => '
-                   'tile.innerText.includes("Баланс счёта") && /123\\s456,78\\s₽/.test(tile.innerText))')
-            expect('document.querySelectorAll("#recent a").length === 2')
-            expect(f'document.querySelector("#recent a[href^=\'#trace/{unlinked}\']")?.innerText.includes("Ошибка")')
-            expect(f'document.querySelector("#recent a[href^=\'#trace/{revision}\']")?.innerText.includes("Отклонено")')
-            evaluate(f'document.querySelector("#recent a[href^=\'#trace/{unlinked}\']").click()')
-            expect(f'location.hash.startsWith("#trace/{unlinked}") && '
-                   'document.querySelector("#trace-steps")?.innerText.includes("Сопоставление события")')
-            expect('document.querySelector(".trace-token-summary")?.textContent.includes('
-                   '"150 · вход 125 · выход 25 · частичный подсчёт")')
-            event_step = 'document.querySelector(\'[data-id="event"]\')'
-            evaluate(f'{event_step}.querySelector("summary").click()')
-            counts = f'Array.from({event_step}.querySelectorAll(".facts dd")).slice(0,3).map(x => x.innerText)'
-            expect(f'{event_step}.innerText.includes("Сервис модели не ответил") && '
-                   f'{event_step}.innerText.includes("Groq") && {event_step}.innerText.includes("60 с") && '
-                   f'{counts}.join(",") === "19,17,8" && '
-                   f'!{event_step}.querySelector("pre") && '
-                   f'{event_step}.querySelector(".step-tokens").textContent.includes("нет данных")')
-            evaluate(f'{event_step}.querySelector(".trace-technical summary").click()')
-            expect(f'{event_step}.querySelector("pre")?.innerText.includes("candidate-0")')
-            category = 'document.querySelector(\'[data-id="0/route-category"]\')'
-            evaluate(f'{category}.querySelector("summary").click()')
-            expect(f'{category}.innerText.includes("Категория новости") && {category}.innerText.includes("Финансы")')
-            failed_route = 'document.querySelector(\'[data-id="0/route-interrupted-test"]\')'
-            evaluate(f'{failed_route}.querySelector("summary").click()')
-            expect(f'{failed_route}.innerText.includes("HTTP 502") && '
-                   f'{failed_route}.innerText.includes("1 из 2 отправленных") && '
-                   f'{failed_route}.querySelector(".step-tokens").textContent.includes("120 · вход 100 · выход 20") && '
-                   f'!{failed_route}.innerText.includes("Связей с компаниями не найдено") && '
-                   f'!{failed_route}.querySelector("pre")')
-            evaluate(f'{failed_route}.querySelector(".trace-technical summary").click()')
-            expect(f'{failed_route}.querySelector("pre")?.innerText.includes("Технический каталог")')
-            empty_route = 'document.querySelector(\'[data-id="0/route"]\')'
-            evaluate(f'{empty_route}.querySelector("summary").click()')
-            expect(f'{empty_route}.innerText.includes("Связей с компаниями не найдено")')
-            evaluate('document.querySelector(".detail-nav a").click()')
-            expect('document.querySelector("#recent a") !== null')
-            expect('!document.querySelector("#recent-telegram")')
-            expect('window.innerWidth === 1440 && document.documentElement.scrollWidth === document.documentElement.clientWidth')
-            cdp('Emulation.setDeviceMetricsOverride', width=375, height=720, deviceScaleFactor=1, mobile=False)
-            expect('window.innerWidth === 375 && document.querySelectorAll("nav a").length === 7 && '
-                   'document.documentElement.scrollWidth === document.documentElement.clientWidth')
-            search('xyz')
-            expect('document.querySelector("#company-name")?.textContent === "Компания Б"')
-            evaluate('document.querySelector("#company-events details").open = true')
-            expect('document.querySelector("#company-events").innerText.includes("Гипотеза")')
-            expect('document.querySelector("#company-events").innerText.includes("Материал того же события") && '
-                   'document.querySelectorAll("#company-events a[href^=\'#trace/\']").length === 1')
-            search('abc')
-            expect('document.querySelector("#company-name")?.textContent === "Компания А"')
-            expect('document.querySelector("#company-events").innerText.includes("Прямая связь")')
-            search('abcz5')
-            expect('document.body.innerText.includes("Среди активных фьючерсов совпадений нет.")')
-            search('abcz6')
-            expect('document.querySelector("#company-contract")?.value === "future"')
-            expect('document.querySelector("#active-tickers")?.innerText.includes("123,45 п.") && '
-                   'document.querySelector("#active-tickers")?.innerText.includes("Экспирация")')
-            evaluate('location.hash = "#decisions"')
-            expect('document.querySelectorAll("#decisions a").length === 2')
-            for name, value in (('company', 'company'), ('contract', 'future'), ('result', 'rejected')):
-                evaluate(f'{{ const field = document.getElementById("decision-{name}"); field.value = "{value}";'
-                         'field.dispatchEvent(new Event("change", {bubbles:true})); }')
-            expect('document.querySelectorAll("#decisions a").length === 1')
-            def set_date(value: str) -> None:
-                evaluate('((field) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set'
-                         f'.call(field, "{value}"); field.dispatchEvent(new Event("input", {{bubbles:true}})); }})'
-                         '(document.querySelector("#decision-from"))')
+            self.exercise_overview(cdp, evaluate, expect, revision, unlinked)
+            self.exercise_ticker_search(search, evaluate, expect)
+            self.exercise_decisions(evaluate, expect, revision)
+            self.exercise_trace_refresh(cdp, evaluate, expect, revision, agent)
+            self.exercise_settings(evaluate, expect, until)
+            self.exercise_testing_and_queue(evaluate, expect)
+            self.exercise_position_controls(evaluate, expect)
 
-            set_date('2099-01-01')
-            expect('document.querySelectorAll("#decisions a").length === 0')
-            set_date('')
-            expect('document.querySelectorAll("#decisions a").length === 1')
-            evaluate('document.querySelector("#decisions a").click()')
-            expect(f'location.hash.startsWith("#trace/{revision}") && document.querySelector("#trace-steps")'
-                   '?.innerText.includes("Критик")')
-            graph_history = 'document.querySelector("#trace-node-history")'
-            expect('document.querySelector(".decision-card")?.innerText.includes("Компания А")')
-            evaluate('document.querySelector(".decision-card button[aria-label^=Итог]").click()')
-            expect('document.activeElement.closest("#trace-steps [data-id=outcome] details[open]") !== null')
-            evaluate('document.querySelector("[data-node=instrument]").click()')
-            expect(f'{graph_history}.innerText.includes("ABCZ6") && '
-                   f'{graph_history}.innerText.includes("typesafe/jev-1.14")')
-            evaluate('document.querySelector("[data-node=analyst]").click()')
-            expect(f'{graph_history}.querySelectorAll(".step").length === 1 && '
-                   f'{graph_history}.innerText.includes("Полный ответ аналитика") && '
-                   f'{graph_history}.querySelector(".step-tokens").textContent.includes("20 · вход 12 · выход 8") && '
-                   f'!{graph_history}.innerText.includes("private-key-in-output")')
-            evaluate('document.querySelector("#trace-steps details").open = true; window.scrollTo(0, 550)')
-            expect('window.scrollY === 550 && !document.querySelector("#trace-steps img")')
-            expect('document.querySelector("#trace-steps a[href=\'https://t.me/source/1\']") !== null')
-            trace_path = agent / 'trace.json'
-            trace = json.loads(trace_path.read_bytes())
-            trace['calls'].append({'id': '3', 'kind': 'analyst', 'status': 'completed',
-                                   'output': {'reason': 'Аналитик уточнил вывод.'}, 'started_at': utc_now().isoformat()})
-            replace_json(trace_path, trace)
-            expect('document.querySelector("#trace-steps").innerText.includes("Аналитик")')
-            expect(f'{graph_history}.querySelectorAll(".step").length === 2 && '
-                   'document.querySelector("[data-node=analyst]").getAttribute("aria-pressed") === "true"')
-            expect('window.scrollY === 550 && document.querySelector("#trace-steps details").open')
-            expect('document.documentElement.scrollWidth === document.documentElement.clientWidth')
-            replace_json(agent / 'trace.json', {'calls': [
-                {'id': '1', 'kind': 'coordinator', 'status': 'completed',
-                 'handoff_to': 'analyst', 'started_at': utc_now().isoformat()},
-                {'id': '2', 'kind': 'tool_selection', 'status': 'completed',
-                 'output': {'tool': 'get_company_news'}, 'actual_model': 'typesafe/jev-1.14',
-                 'started_at': utc_now().isoformat()},
-                {'id': '3', 'kind': 'get_company_news', 'status': 'completed', 'tool': 'get_company_news',
-                 'tool_call_id': 'news-request',
-                 'arguments': {'company_id': 'company'},
-                 'output': {'news': []}, 'started_at': utc_now().isoformat()},
-                {'id': '4', 'kind': 'analyst', 'status': 'completed', 'handoff_to': 'critic',
-                 'output': {'reason': 'Аналитик проверил прогноз.'}, 'started_at': utc_now().isoformat()},
-                {'id': '5', 'kind': 'critic', 'status': 'completed',
-                 'output': {'approved': True}, 'started_at': utc_now().isoformat()},
-            ]})
-            archive = Archive(self.root / 'publications')
-            with closing(archive.db):
-                archive.save_result({'revision': revision, 'stage': 'agent', 'status': 'candidate',
-                                      'critic_status': 'approved'})
-            expect('document.querySelector(".agent-trace-summary")?.innerText.includes("Одобрено")')
-            evaluate('document.querySelector("[data-id=\'0/agent/1\'] details").open = true')
-            expect('document.querySelector("[data-id=\'0/agent/1\']").innerText.includes("Аналитику")')
-            evaluate('document.querySelector("[data-node=tool_selection]").click()')
-            expect(f'{graph_history}.innerText.includes("Выбор инструмента") && '
-                   f'{graph_history}.innerText.includes("typesafe/jev-1.14")')
-            evaluate('document.querySelector("[data-id=\'0/agent/4\'] details").open = true')
-            expect('document.querySelector("[data-id=\'0/agent/4\']").innerText.includes("Аналитик проверил прогноз.")')
-            expect('document.querySelector(".trace-edge.tool") !== null && '
-                   'document.querySelector(".trace-edge.handoff") !== null && '
-                   'document.documentElement.scrollWidth === document.documentElement.clientWidth')
-            evaluate('document.querySelector("[data-node=get_company_news]").focus()')
-            expect('document.activeElement?.dataset.node === "get_company_news"')
-            cdp('Input.dispatchKeyEvent', type='keyDown', key='Enter', code='Enter', text='\r',
-                unmodifiedText='\r', windowsVirtualKeyCode=13)
-            cdp('Input.dispatchKeyEvent', type='keyUp', key='Enter', code='Enter', windowsVirtualKeyCode=13)
-            expect(f'{graph_history}.innerText.includes("Публикаций найдено") && '
-                   f'{graph_history}.innerText.includes("Выбор инструмента → Поиск новостей компании")')
-            cdp('Emulation.setDeviceMetricsOverride', width=1440, height=900, deviceScaleFactor=1, mobile=False)
-            evaluate('document.querySelector("[data-node=critic]").click()')
-            expect(f'{graph_history}.innerText.includes("Аналитик → Критик") && '
-                   'document.documentElement.scrollWidth === document.documentElement.clientWidth')
-            evaluate('location.hash = "#trades"')
-            expect('document.body.innerText.includes("В журнале пока нет торговых циклов.")')
-            evaluate('location.hash = "#settings"')
-            expect('document.querySelector("textarea[rows=\'5\']")?.value === "example"')
-            evaluate('((field) => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set'
-                     '.call(field, "another"); field.dispatchEvent(new Event("input", {bubbles:true})); })'
-                     '(document.querySelector("textarea[rows=\'5\']"))')
-            evaluate('document.querySelector(".save-bar .primary").click()')
-            expect('document.body.innerText.includes("Для применения перезапустите обработчик.")')
-            expect('document.querySelector("#chat-aggregator").value === "openrouter" && '
-                   'document.querySelector(".save-bar .primary").disabled')
-            evaluate('((field) => { field.value = "sandbox"; field.dispatchEvent(new Event("change", {bubbles:true})); })'
-                     '(document.querySelector("select:has(option[value=sandbox])"))')
-            expect('!document.querySelector("#analysis-strategy") && '
-                   '!document.querySelector(".save-bar .primary").disabled')
-            evaluate('((field) => { field.value = "observation"; field.dispatchEvent(new Event("change", {bubbles:true})); })'
-                     '(document.querySelector("select:has(option[value=sandbox])"))')
-            evaluate('((field) => { field.value = "groq"; field.dispatchEvent(new Event("change", {bubbles:true})); })'
-                     '(document.querySelector("#chat-aggregator"))')
-            expect('Array.from(document.querySelectorAll("label.field")).some(field => '
-                   'field.innerText.trim() === "Аналитик" && '
-                   'field.querySelector("input")?.value === "openai/gpt-oss-120b")')
-            with patch('news_futures.api.settings.load_token', return_value='test-key'):
-                evaluate('document.querySelector(".save-bar .primary").click()')
-                until(lambda: self.operator.worker.controls_state.saved().get('aggregator') == 'groq')
-                expect('document.querySelector(".save-bar .primary").disabled && '
-                       'document.querySelector("#chat-aggregator").value === "groq"')
-            worker = self.operator.worker
-            saved = worker.controls_state.saved()
-            worker._update(json.dumps({'aggregator': 'groq', 'models': saved['groq_models'],
-                                       'routing': {'model': saved['groq_models']['decisions'], 'transport': 'chat'}}).encode(), '')
-            expect('Array.from(document.querySelectorAll(".facts dt")).some(term => '
-                   'term.textContent === "Провайдер моделей" && term.nextElementSibling.textContent === "Groq")')
-            expect('!document.querySelector("#routing-transport") && '
-                   'document.querySelector("#routing-model").value === "openai/gpt-oss-120b" && '
-                   'document.body.innerText.includes("Groq Chat Completions")')
-            evaluate('((field) => { field.value = "openrouter"; field.dispatchEvent(new Event("change", {bubbles:true})); })'
-                     '(document.querySelector("#chat-aggregator"))')
-            expect('document.querySelector("#routing-transport").value === "decisions"')
-            evaluate('((field) => { field.value = "chat"; field.dispatchEvent(new Event("change", {bubbles:true})); })'
-                     '(document.querySelector("#routing-transport"))')
+    def exercise_overview(
+        self, cdp: Callable[..., dict[str, Any]], evaluate: Callable[[str], Any],
+        expect: Callable[[str], None], revision: str, unlinked: str,
+    ) -> None:
+        cdp('Emulation.setDeviceMetricsOverride', width=1440, height=1024, deviceScaleFactor=1, mobile=False)
+        cdp('Page.navigate', url=self.origin)
+        expect('Array.from(document.querySelectorAll(".metric")).some(tile => '
+               'tile.innerText.includes("Баланс счёта") && /123\\s456,78\\s₽/.test(tile.innerText))')
+        expect('document.querySelectorAll("#recent a").length === 2')
+        expect(f'document.querySelector("#recent a[href^=\'#trace/{unlinked}\']")?.innerText.includes("Ошибка")')
+        expect(f'document.querySelector("#recent a[href^=\'#trace/{revision}\']")?.innerText.includes("Отклонено")')
+        evaluate(f'document.querySelector("#recent a[href^=\'#trace/{unlinked}\']").click()')
+        expect(f'location.hash.startsWith("#trace/{unlinked}") && '
+               'document.querySelector("#trace-steps")?.innerText.includes("Сопоставление события")')
+        expect('document.querySelector(".trace-token-summary")?.textContent.includes('
+               '"150 · вход 125 · выход 25 · частичный подсчёт")')
+        event_step = 'document.querySelector(\'[data-id="event"]\')'
+        evaluate(f'{event_step}.querySelector("summary").click()')
+        counts = f'Array.from({event_step}.querySelectorAll(".facts dd")).slice(0,3).map(x => x.innerText)'
+        expect(f'{event_step}.innerText.includes("Сервис модели не ответил") && '
+               f'{event_step}.innerText.includes("Groq") && {event_step}.innerText.includes("60 с") && '
+               f'{counts}.join(",") === "19,17,8" && '
+               f'!{event_step}.querySelector("pre") && '
+               f'{event_step}.querySelector(".step-tokens").textContent.includes("нет данных")')
+        evaluate(f'{event_step}.querySelector(".trace-technical summary").click()')
+        expect(f'{event_step}.querySelector("pre")?.innerText.includes("candidate-0")')
+        category = 'document.querySelector(\'[data-id="0/route-category"]\')'
+        evaluate(f'{category}.querySelector("summary").click()')
+        expect(f'{category}.innerText.includes("Категория новости") && {category}.innerText.includes("Финансы")')
+        failed_route = 'document.querySelector(\'[data-id="0/route-interrupted-test"]\')'
+        evaluate(f'{failed_route}.querySelector("summary").click()')
+        expect(f'{failed_route}.innerText.includes("HTTP 502") && '
+               f'{failed_route}.innerText.includes("1 из 2 отправленных") && '
+               f'{failed_route}.querySelector(".step-tokens").textContent.includes("120 · вход 100 · выход 20") && '
+               f'!{failed_route}.innerText.includes("Связей с компаниями не найдено") && '
+               f'!{failed_route}.querySelector("pre")')
+        evaluate(f'{failed_route}.querySelector(".trace-technical summary").click()')
+        expect(f'{failed_route}.querySelector("pre")?.innerText.includes("Технический каталог")')
+        empty_route = 'document.querySelector(\'[data-id="0/route"]\')'
+        evaluate(f'{empty_route}.querySelector("summary").click()')
+        expect(f'{empty_route}.innerText.includes("Связей с компаниями не найдено")')
+        evaluate('document.querySelector(".detail-nav a").click()')
+        expect('document.querySelector("#recent a") !== null')
+        expect('!document.querySelector("#recent-telegram")')
+        expect('window.innerWidth === 1440 && document.documentElement.scrollWidth === document.documentElement.clientWidth')
+        cdp('Emulation.setDeviceMetricsOverride', width=375, height=720, deviceScaleFactor=1, mobile=False)
+        expect('window.innerWidth === 375 && document.querySelectorAll("nav a").length === 7 && '
+               'document.documentElement.scrollWidth === document.documentElement.clientWidth')
+
+    def exercise_ticker_search(
+        self, search: Callable[[str], None], evaluate: Callable[[str], Any], expect: Callable[[str], None],
+    ) -> None:
+        search('xyz')
+        expect('document.querySelector("#company-name")?.textContent === "Компания Б"')
+        evaluate('document.querySelector("#company-events details").open = true')
+        expect('document.querySelector("#company-events").innerText.includes("Гипотеза")')
+        expect('document.querySelector("#company-events").innerText.includes("Материал того же события") && '
+               'document.querySelectorAll("#company-events a[href^=\'#trace/\']").length === 1')
+        search('abc')
+        expect('document.querySelector("#company-name")?.textContent === "Компания А"')
+        expect('document.querySelector("#company-events").innerText.includes("Прямая связь")')
+        search('abcz5')
+        expect('document.body.innerText.includes("Среди активных фьючерсов совпадений нет.")')
+        search('abcz6')
+        expect('document.querySelector("#company-contract")?.value === "future"')
+        expect('document.querySelector("#active-tickers")?.innerText.includes("123,45 п.") && '
+               'document.querySelector("#active-tickers")?.innerText.includes("Экспирация")')
+
+    def exercise_decisions(
+        self, evaluate: Callable[[str], Any], expect: Callable[[str], None], revision: str,
+    ) -> None:
+        evaluate('location.hash = "#decisions"')
+        expect('document.querySelectorAll("#decisions a").length === 2')
+        for name, value in (('company', 'company'), ('contract', 'future'), ('result', 'rejected')):
+            evaluate(f'{{ const field = document.getElementById("decision-{name}"); field.value = "{value}";'
+                     'field.dispatchEvent(new Event("change", {bubbles:true})); }')
+        expect('document.querySelectorAll("#decisions a").length === 1')
+        def set_date(value: str) -> None:
             evaluate('((field) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set'
-                     '.call(field, "test/route:free"); field.dispatchEvent(new Event("input", {bubbles:true})); })'
-                     '(document.querySelector("#routing-model"))')
-            with patch('news_futures.api.settings.load_token', return_value='test-key'):
-                evaluate('document.querySelector(".save-bar .primary").click()')
-                until(lambda: worker.controls_state.saved().get('routing') == {'model': 'test/route:free', 'transport': 'chat'})
+                     f'.call(field, "{value}"); field.dispatchEvent(new Event("input", {{bubbles:true}})); }})'
+                     '(document.querySelector("#decision-from"))')
+
+        set_date('2099-01-01')
+        expect('document.querySelectorAll("#decisions a").length === 0')
+        set_date('')
+        expect('document.querySelectorAll("#decisions a").length === 1')
+        evaluate('document.querySelector("#decisions a").click()')
+        expect(f'location.hash.startsWith("#trace/{revision}") && document.querySelector("#trace-steps")'
+               '?.innerText.includes("Критик")')
+
+    def exercise_trace_refresh(
+        self, cdp: Callable[..., dict[str, Any]], evaluate: Callable[[str], Any],
+        expect: Callable[[str], None], revision: str, agent: Path,
+    ) -> None:
+        graph_history = 'document.querySelector("#trace-node-history")'
+        expect('document.querySelector(".decision-card")?.innerText.includes("Компания А")')
+        evaluate('document.querySelector(".decision-card button[aria-label^=Итог]").click()')
+        expect('document.activeElement.closest("#trace-steps [data-id=outcome] details[open]") !== null')
+        evaluate('document.querySelector("[data-node=instrument]").click()')
+        expect(f'{graph_history}.innerText.includes("ABCZ6") && '
+               f'{graph_history}.innerText.includes("typesafe/jev-1.14")')
+        evaluate('document.querySelector("[data-node=analyst]").click()')
+        expect(f'{graph_history}.querySelectorAll(".step").length === 1 && '
+               f'{graph_history}.innerText.includes("Полный ответ аналитика") && '
+               f'{graph_history}.querySelector(".step-tokens").textContent.includes("20 · вход 12 · выход 8") && '
+               f'!{graph_history}.innerText.includes("private-key-in-output")')
+        evaluate('document.querySelector("#trace-steps details").open = true; window.scrollTo(0, 550)')
+        expect('window.scrollY === 550 && !document.querySelector("#trace-steps img")')
+        expect('document.querySelector("#trace-steps a[href=\'https://t.me/source/1\']") !== null')
+        trace_path = agent / 'trace.json'
+        trace = json.loads(trace_path.read_bytes())
+        trace['calls'].append({'id': '3', 'kind': 'analyst', 'status': 'completed',
+                               'output': {'reason': 'Аналитик уточнил вывод.'}, 'started_at': utc_now().isoformat()})
+        replace_json(trace_path, trace)
+        expect('document.querySelector("#trace-steps").innerText.includes("Аналитик")')
+        expect(f'{graph_history}.querySelectorAll(".step").length === 2 && '
+               'document.querySelector("[data-node=analyst]").getAttribute("aria-pressed") === "true"')
+        expect('window.scrollY === 550 && document.querySelector("#trace-steps details").open')
+        expect('document.documentElement.scrollWidth === document.documentElement.clientWidth')
+        replace_json(agent / 'trace.json', {'calls': [
+            {'id': '1', 'kind': 'coordinator', 'status': 'completed',
+             'handoff_to': 'analyst', 'started_at': utc_now().isoformat()},
+            {'id': '2', 'kind': 'tool_selection', 'status': 'completed',
+             'output': {'tool': 'get_company_news'}, 'actual_model': 'typesafe/jev-1.14',
+             'started_at': utc_now().isoformat()},
+            {'id': '3', 'kind': 'get_company_news', 'status': 'completed', 'tool': 'get_company_news',
+             'tool_call_id': 'news-request',
+             'arguments': {'company_id': 'company'},
+             'output': {'news': []}, 'started_at': utc_now().isoformat()},
+            {'id': '4', 'kind': 'analyst', 'status': 'completed', 'handoff_to': 'critic',
+             'output': {'reason': 'Аналитик проверил прогноз.'}, 'started_at': utc_now().isoformat()},
+            {'id': '5', 'kind': 'critic', 'status': 'completed',
+             'output': {'approved': True}, 'started_at': utc_now().isoformat()},
+        ]})
+        archive = Archive(self.root / 'publications')
+        with closing(archive.db):
+            archive.save_result({'revision': revision, 'stage': 'agent', 'status': 'candidate',
+                                  'critic_status': 'approved'})
+        expect('document.querySelector(".agent-trace-summary")?.innerText.includes("Одобрено")')
+        evaluate('document.querySelector("[data-id=\'0/agent/1\'] details").open = true')
+        expect('document.querySelector("[data-id=\'0/agent/1\']").innerText.includes("Аналитику")')
+        evaluate('document.querySelector("[data-node=tool_selection]").click()')
+        expect(f'{graph_history}.innerText.includes("Выбор инструмента") && '
+               f'{graph_history}.innerText.includes("typesafe/jev-1.14")')
+        evaluate('document.querySelector("[data-id=\'0/agent/4\'] details").open = true')
+        expect('document.querySelector("[data-id=\'0/agent/4\']").innerText.includes("Аналитик проверил прогноз.")')
+        expect('document.querySelector(".trace-edge.tool") !== null && '
+               'document.querySelector(".trace-edge.handoff") !== null && '
+               'document.documentElement.scrollWidth === document.documentElement.clientWidth')
+        evaluate('document.querySelector("[data-node=get_company_news]").focus()')
+        expect('document.activeElement?.dataset.node === "get_company_news"')
+        cdp('Input.dispatchKeyEvent', type='keyDown', key='Enter', code='Enter', text='\r',
+            unmodifiedText='\r', windowsVirtualKeyCode=13)
+        cdp('Input.dispatchKeyEvent', type='keyUp', key='Enter', code='Enter', windowsVirtualKeyCode=13)
+        expect(f'{graph_history}.innerText.includes("Публикаций найдено") && '
+               f'{graph_history}.innerText.includes("Выбор инструмента → Поиск новостей компании")')
+        cdp('Emulation.setDeviceMetricsOverride', width=1440, height=900, deviceScaleFactor=1, mobile=False)
+        evaluate('document.querySelector("[data-node=critic]").click()')
+        expect(f'{graph_history}.innerText.includes("Аналитик → Критик") && '
+               'document.documentElement.scrollWidth === document.documentElement.clientWidth')
+
+    def exercise_settings(
+        self, evaluate: Callable[[str], Any], expect: Callable[[str], None], until: Callable[[Callable[[], object]], None],
+    ) -> None:
+        evaluate('location.hash = "#trades"')
+        expect('document.body.innerText.includes("В журнале пока нет торговых циклов.")')
+        evaluate('location.hash = "#settings"')
+        expect('document.querySelector("textarea[rows=\'5\']")?.value === "example"')
+        evaluate('((field) => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set'
+                 '.call(field, "another"); field.dispatchEvent(new Event("input", {bubbles:true})); })'
+                 '(document.querySelector("textarea[rows=\'5\']"))')
+        evaluate('document.querySelector(".save-bar .primary").click()')
+        expect('document.body.innerText.includes("Для применения перезапустите обработчик.")')
+        expect('document.querySelector("#chat-aggregator").value === "openrouter" && '
+               'document.querySelector(".save-bar .primary").disabled')
+        evaluate('((field) => { field.value = "sandbox"; field.dispatchEvent(new Event("change", {bubbles:true})); })'
+                 '(document.querySelector("select:has(option[value=sandbox])"))')
+        expect('!document.querySelector("#analysis-strategy") && '
+               '!document.querySelector(".save-bar .primary").disabled')
+        evaluate('((field) => { field.value = "observation"; field.dispatchEvent(new Event("change", {bubbles:true})); })'
+                 '(document.querySelector("select:has(option[value=sandbox])"))')
+        evaluate('((field) => { field.value = "groq"; field.dispatchEvent(new Event("change", {bubbles:true})); })'
+                 '(document.querySelector("#chat-aggregator"))')
+        expect('Array.from(document.querySelectorAll("label.field")).some(field => '
+               'field.innerText.trim() === "Аналитик" && '
+               'field.querySelector("input")?.value === "openai/gpt-oss-120b")')
+        with patch('news_futures.api.settings.load_token', return_value='test-key'):
+            evaluate('document.querySelector(".save-bar .primary").click()')
+            until(lambda: self.operator.worker.controls_state.saved().get('aggregator') == 'groq')
             expect('document.querySelector(".save-bar .primary").disabled && '
-                   'document.querySelector("#routing-model").value === "test/route:free"')
-            evaluate('location.hash = "#testing"')
-            expect('document.querySelector("#test-news-text") !== null')
-            evaluate('((field) => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set'
-                     '.call(field, "Тестовая новость из браузера"); field.dispatchEvent(new Event("input", {bubbles:true})); })'
-                     '(document.querySelector("#test-news-text"))')
-            evaluate('document.querySelector("#test-news-text").form.querySelector("button").click()')
-            expect('document.querySelector("#test-news-list a")?.innerText.includes("Тестовая новость из браузера")')
-            evaluate('document.querySelector("#test-news-list a").click()')
-            expect('document.querySelector(".detail-nav a")?.getAttribute("href") === "#testing" && '
-                   'document.querySelector(".agent-trace-summary")?.innerText.includes("Тестовая новость")')
-            evaluate('location.hash = "#queue"')
-            slots = 'document.querySelector("input[name=slots]")'
-            expect(f'{slots}?.value === "1"')
-            evaluate(f'{slots}.value = "3"; {slots}.form.requestSubmit()')
-            expect(f'{slots}.defaultValue === "3"')
-            pause_button = 'Array.from(document.querySelectorAll(".panel-heading button")).find(b => b.textContent.includes("обработку"))'
-            expect(f'{pause_button}?.disabled === false')
-            evaluate(f'{pause_button}.click()')
-            expect(f'{pause_button}?.textContent.includes("Продолжить") && !{pause_button}.disabled')
-            evaluate(f'{pause_button}.click()')
-            expect(f'{pause_button}?.textContent.includes("Приостановить")')
-            queue_item = 'Array.from(document.querySelectorAll(".queue-list li")).find(item => item.innerText.includes("Тестовая новость из браузера"))'
-            expect(f'{queue_item}?.querySelector("button")?.disabled === false')
-            expect(f'{queue_item}.querySelector("details").open === false')
-            evaluate(f'{queue_item}.querySelector("summary").click()')
-            expect(f'{queue_item}.querySelector(".queue-text").innerText.includes("Тестовая новость из браузера")')
-            evaluate(f'{queue_item}.querySelector("summary").click()')
-            expect(f'{queue_item}.querySelector("details").open === false')
-            evaluate(f'{queue_item}.querySelector("button").click()')
-            expect(f'!({queue_item}) && document.body.innerText.includes("Новость удалена из очереди")')
-            evaluate('document.querySelector(".queue-nav a:last-child").click()')
-            expect('document.querySelector(".queue-nav [aria-current]").getAttribute("href") === "#queue/history"')
-            history_item = 'Array.from(document.querySelectorAll(".queue-list li")).find(item => item.innerText.includes("Компания А"))'
-            expect(f'{history_item}?.innerText.includes("Компания Б · Гипотеза") && '
-                   'document.querySelector(".queue-list").innerText.includes("Нет сохранённой привязки к компании")')
-            expect(f'{history_item}.querySelector("details").open === false && '
-                   f'{history_item}.querySelector(".queue-preview").textContent.length < 170')
-            evaluate(f'{history_item}.querySelector("summary").click()')
-            expect(f'{history_item}.querySelector(".queue-text").innerText.length > 1000 && '
-                   f'{history_item}.querySelector(".queue-text img") === null')
-            evaluate('location.hash = "#overview"')
-            expect('Array.from(document.querySelectorAll(".hero button")).some(button => '
-                   'button.innerText === "Пауза новых входов" && !button.disabled)')
-            evaluate('Array.from(document.querySelectorAll(".hero button")).find(button => '
-                     'button.innerText === "Пауза новых входов").click()')
-            expect('document.querySelector(".status-strip").innerText.includes("Входы на паузе")')
-            archive = Archive(self.root / 'publications')
-            with worker.lock, closing(archive.db), transaction(archive.db):
-                worker.state = 'running'
-                worker.run_id = 'browser-test'
-                worker.profile = self.profile | {'mode': 'sandbox'}
-                archive.db.exec_driver_sql('INSERT INTO runtime_status VALUES (1, %s) ON CONFLICT (id) DO UPDATE SET data = excluded.data', (json.dumps(
-                    worker.profile | {'run_id': worker.run_id, 'broker': 'connected', 'confirmed': True,
-                                      'last_confirmed': {'checked_at': utc_now().isoformat(),
-                                                         'position': {'id': uuid4().hex, 'contract_id': 'future',
-                                                                      'side': 'short', 'quantity': 2},
-                                                         'protection': {'status': 'confirmed'}}},
-                ),))
-            expect('document.querySelector(".card-actions button")?.disabled === false')
-            evaluate('document.querySelector(".card-actions button").click()')
-            expect('document.querySelector("dialog").open && document.querySelector("dialog").innerText.includes("2 лот.")'
-                   ' && document.querySelector("dialog").innerText.includes("Шорт")')
-            evaluate('document.querySelector("dialog .destructive").click()')
-            expect('document.body.innerText.includes("Запрос принят.") && '
-                   'document.body.innerText.includes("Ожидает сверки")')
+                   'document.querySelector("#chat-aggregator").value === "groq"')
+        worker = self.operator.worker
+        saved = worker.controls_state.saved()
+        worker._update(json.dumps({'aggregator': 'groq', 'models': saved['groq_models'],
+                                   'routing': {'model': saved['groq_models']['decisions'], 'transport': 'chat'}}).encode(), '')
+        expect('Array.from(document.querySelectorAll(".facts dt")).some(term => '
+               'term.textContent === "Провайдер моделей" && term.nextElementSibling.textContent === "Groq")')
+        expect('!document.querySelector("#routing-transport") && '
+               'document.querySelector("#routing-model").value === "openai/gpt-oss-120b" && '
+               'document.body.innerText.includes("Groq Chat Completions")')
+        evaluate('((field) => { field.value = "openrouter"; field.dispatchEvent(new Event("change", {bubbles:true})); })'
+                 '(document.querySelector("#chat-aggregator"))')
+        expect('document.querySelector("#routing-transport").value === "decisions"')
+        evaluate('((field) => { field.value = "chat"; field.dispatchEvent(new Event("change", {bubbles:true})); })'
+                 '(document.querySelector("#routing-transport"))')
+        evaluate('((field) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set'
+                 '.call(field, "test/route:free"); field.dispatchEvent(new Event("input", {bubbles:true})); })'
+                 '(document.querySelector("#routing-model"))')
+        with patch('news_futures.api.settings.load_token', return_value='test-key'):
+            evaluate('document.querySelector(".save-bar .primary").click()')
+            until(lambda: worker.controls_state.saved().get('routing') == {'model': 'test/route:free', 'transport': 'chat'})
+        expect('document.querySelector(".save-bar .primary").disabled && '
+               'document.querySelector("#routing-model").value === "test/route:free"')
+
+    def exercise_testing_and_queue(
+        self, evaluate: Callable[[str], Any], expect: Callable[[str], None],
+    ) -> None:
+        evaluate('location.hash = "#testing"')
+        expect('document.querySelector("#test-news-text") !== null')
+        evaluate('((field) => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set'
+                 '.call(field, "Тестовая новость из браузера"); field.dispatchEvent(new Event("input", {bubbles:true})); })'
+                 '(document.querySelector("#test-news-text"))')
+        evaluate('document.querySelector("#test-news-text").form.querySelector("button").click()')
+        expect('document.querySelector("#test-news-list a")?.innerText.includes("Тестовая новость из браузера")')
+        evaluate('document.querySelector("#test-news-list a").click()')
+        expect('document.querySelector(".detail-nav a")?.getAttribute("href") === "#testing" && '
+               'document.querySelector(".agent-trace-summary")?.innerText.includes("Тестовая новость")')
+        evaluate('location.hash = "#queue"')
+        slots = 'document.querySelector("input[name=slots]")'
+        expect(f'{slots}?.value === "1"')
+        evaluate(f'{slots}.value = "3"; {slots}.form.requestSubmit()')
+        expect(f'{slots}.defaultValue === "3"')
+        pause_button = 'Array.from(document.querySelectorAll(".panel-heading button")).find(b => b.textContent.includes("обработку"))'
+        expect(f'{pause_button}?.disabled === false')
+        evaluate(f'{pause_button}.click()')
+        expect(f'{pause_button}?.textContent.includes("Продолжить") && !{pause_button}.disabled')
+        evaluate(f'{pause_button}.click()')
+        expect(f'{pause_button}?.textContent.includes("Приостановить")')
+        queue_item = 'Array.from(document.querySelectorAll(".queue-list li")).find(item => item.innerText.includes("Тестовая новость из браузера"))'
+        expect(f'{queue_item}?.querySelector("button")?.disabled === false')
+        expect(f'{queue_item}.querySelector("details").open === false')
+        evaluate(f'{queue_item}.querySelector("summary").click()')
+        expect(f'{queue_item}.querySelector(".queue-text").innerText.includes("Тестовая новость из браузера")')
+        evaluate(f'{queue_item}.querySelector("summary").click()')
+        expect(f'{queue_item}.querySelector("details").open === false')
+        evaluate(f'{queue_item}.querySelector("button").click()')
+        expect(f'!({queue_item}) && document.body.innerText.includes("Новость удалена из очереди")')
+        evaluate('document.querySelector(".queue-nav a:last-child").click()')
+        expect('document.querySelector(".queue-nav [aria-current]").getAttribute("href") === "#queue/history"')
+        history_item = 'Array.from(document.querySelectorAll(".queue-list li")).find(item => item.innerText.includes("Компания А"))'
+        expect(f'{history_item}?.innerText.includes("Компания Б · Гипотеза") && '
+               'document.querySelector(".queue-list").innerText.includes("Нет сохранённой привязки к компании")')
+        expect(f'{history_item}.querySelector("details").open === false && '
+               f'{history_item}.querySelector(".queue-preview").textContent.length < 170')
+        evaluate(f'{history_item}.querySelector("summary").click()')
+        expect(f'{history_item}.querySelector(".queue-text").innerText.length > 1000 && '
+               f'{history_item}.querySelector(".queue-text img") === null')
+
+    def exercise_position_controls(
+        self, evaluate: Callable[[str], Any], expect: Callable[[str], None],
+    ) -> None:
+        worker = self.operator.worker
+        evaluate('location.hash = "#overview"')
+        expect('Array.from(document.querySelectorAll(".hero button")).some(button => '
+               'button.innerText === "Пауза новых входов" && !button.disabled)')
+        evaluate('Array.from(document.querySelectorAll(".hero button")).find(button => '
+                 'button.innerText === "Пауза новых входов").click()')
+        expect('document.querySelector(".status-strip").innerText.includes("Входы на паузе")')
+        archive = Archive(self.root / 'publications')
+        with worker.lock, closing(archive.db), transaction(archive.db):
+            worker.state = 'running'
+            worker.run_id = 'browser-test'
+            worker.profile = self.profile | {'mode': 'sandbox'}
+            archive.db.exec_driver_sql('INSERT INTO runtime_status VALUES (1, %s) ON CONFLICT (id) DO UPDATE SET data = excluded.data', (json.dumps(
+                worker.profile | {'run_id': worker.run_id, 'broker': 'connected', 'confirmed': True,
+                                  'last_confirmed': {'checked_at': utc_now().isoformat(),
+                                                     'position': {'id': uuid4().hex, 'contract_id': 'future',
+                                                                  'side': 'short', 'quantity': 2},
+                                                     'protection': {'status': 'confirmed'}}},
+            ),))
+        expect('document.querySelector(".card-actions button")?.disabled === false')
+        evaluate('document.querySelector(".card-actions button").click()')
+        expect('document.querySelector("dialog").open && document.querySelector("dialog").innerText.includes("2 лот.")'
+               ' && document.querySelector("dialog").innerText.includes("Шорт")')
+        evaluate('document.querySelector("dialog .destructive").click()')
+        expect('document.body.innerText.includes("Запрос принят.") && '
+               'document.body.innerText.includes("Ожидает сверки")')
 
     @unittest.skipUnless(sys.platform == 'win32', 'Windows file sharing')
     def test_saved_artifact_is_replaced_after_a_concurrent_windows_read(self) -> None:

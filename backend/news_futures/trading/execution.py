@@ -68,15 +68,32 @@ def reconciled_fills(entry: EntryReservation, state: TradeState) -> tuple[int, d
     return remaining, {fill.order_id: [fill.lots, str(fill.price_points.normalize())] for fill in fills}
 
 
-def protection_matches(entry: EntryReservation, lots: int, active: tuple[Protection, ...],
-                       *, stop_loss_only: bool = False) -> bool:
+def protection_matches(entry: EntryReservation, lots: int, active: tuple[Protection, ...]) -> bool:
+    return _protection_matches(entry, lots, active, {('sl', entry.stop_loss), ('tp', entry.take_profit)})
+
+
+def stop_loss_matches(entry: EntryReservation, lots: int, active: tuple[Protection, ...]) -> bool:
+    return _protection_matches(entry, lots, active, {('sl', entry.stop_loss)})
+
+
+def _protection_matches(
+    entry: EntryReservation, lots: int, active: tuple[Protection, ...], expected: set[tuple[str, Decimal]],
+) -> bool:
     expected_side = 'sell' if entry.side == 'long' else 'buy'
-    expected = {('sl', entry.stop_loss)}
-    if not stop_loss_only:
-        expected.add(('tp', entry.take_profit))
     verified = {(stop.kind, stop.trigger_points) for stop in active
                 if stop.lots == lots and stop.side == expected_side and stop.terms_confirmed}
     return len(active) == len(expected) and verified == expected
+
+
+def safe_entry_fill(entry: EntryReservation, fill: Fill | None) -> bool:
+    sign = 1 if entry.side == 'long' else -1
+    return (fill is not None
+            and sign * fill.price_points <= sign * entry.entry_price
+            and min(entry.stop_loss, entry.take_profit) < fill.price_points < max(entry.stop_loss, entry.take_profit))
+
+
+def preserves_confirmed_fills(confirmed: dict[str, list[int | str]], current: dict[str, list[int | str]]) -> bool:
+    return all(current.get(order_id) == fill for order_id, fill in confirmed.items())
 
 
 def close_requests(operations: dict[str, str]) -> list[tuple[str, str]]:

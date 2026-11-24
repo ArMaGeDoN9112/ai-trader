@@ -222,74 +222,103 @@ class NewsQueries:
         self._catalog = catalog
         self._series = series
 
+    def _linked_news(
+        self, company: str, runtime: dict[str, tuple[dict[str, Any], Any]],
+        history_by_revision: dict[str, list[dict[str, Any]]],
+        companies: dict[str, Any], contracts: dict[str, dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[str]]:
+        decisions = []
+        publications = []
+        linked_companies: set[str] = set()
+        for key, history, result in archive_news(self._root, runtime, history_by_revision):
+            current = history[-1]
+            bindings = {link['company_id']: link for link in current['links']}
+            linked_companies.update(bindings)
+            assessments: dict[str, dict[str, Any]] = {}
+            agent_proposal = result.get('proposal') or {}
+            if company in bindings and agent_proposal.get('company_id') == company:
+                assessments.update({check['contract_id']: check | {'at': result['at']}
+                                    for check in agent_proposal.get('assessments', [])})
+            directory = self._root / 'decisions' / key
+            if bindings.keys() - companies.keys():
+                saved_catalog = artifact(directory / 'route' / 'catalog.json')
+                for owner in bindings.keys() - companies.keys():
+                    if owner in saved_catalog:
+                        companies[owner] = fields(saved_catalog[owner], 'names', 'tickers')
+            selection = artifact(directory / 'instrument.json').get('selected')
+            related_contracts = set()
+            if selection:
+                remember_contract(contracts, selection)
+                related_contracts.add(selection['contract_id'])
+            row = summary(key, current, result, related_contracts)
+            decisions.append(row)
+            if company in bindings:
+                binding = fields(bindings[company], 'kind', 'basis', 'score', 'confidence')
+                publications.append(company_edition(row, current, binding, list(assessments.values())))
+        return decisions, publications, linked_companies
+
+    @staticmethod
+    def _add_unlinked_news(
+        db: Connection, runtime: dict[str, tuple[dict[str, Any], Any]], decisions: list[dict[str, Any]],
+    ) -> None:
+        linked = {row['revision'] for row in decisions}
+        for telegram in telegram_rows(db):
+            key = telegram['revision']
+            if key not in linked:
+                publication, result = runtime.get(key) or (json.loads(telegram['publication']), {})
+                decisions.append(summary(key, {'publication': publication, 'links': []},
+                                         {'status': telegram['status']} | result, set()))
+
+    @staticmethod
+    def _add_related_editions(
+        history_by_revision: dict[str, list[dict[str, Any]]], publications: list[dict[str, Any]],
+    ) -> None:
+        event_ids = {row['event_id'] for row in publications if row['event_id']}
+        revisions = {row['revision'] for row in publications}
+        for key, history in history_by_revision.items():
+            if REVISION.fullmatch(key) and key not in revisions and history and history[-1]['event_id'] in event_ids:
+                current = history[-1]
+                publications.append(company_edition(summary(key, current, {}, set()), current, None, []))
+
+    @staticmethod
+    def _order_history(
+        events: Connection, cycles: list[dict[str, Any]], company: str, contracts: dict[str, dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        orders = []
+        for cycle in cycles:
+            terms = cycle['terms']
+            contract_id = terms['contract_id']
+            owner = contracts.setdefault(contract_id, {'company_id': terms.get('company_id'), 'ticker': None})
+            if not company or owner['company_id'] != company:
+                continue
+            intents: dict[str, dict[str, Any]] = {}
+            for step in journal_events(events, cycle['id']):
+                details = step['details']
+                operation = details.get('operation_id')
+                if step['kind'] == 'intent':
+                    order = {'id': operation, 'contract_id': contract_id, 'action': details['action'],
+                             'at': step['at'], 'status': 'intent'}
+                    intents[operation] = order
+                    orders.append(order)
+                elif operation in intents:
+                    intents[operation]['status'] = step['kind']
+        return orders
+
     def feed(self, profile: dict[str, Any], company: str) -> dict[str, Any]:
         companies = dict(self._catalog)
         contracts = {key: dict(item) for key, item in self._series.items()}
-        decisions = []
-        publications = []
-        orders = []
-        linked_companies: set[str] = set()
         with (read_archive(self._root / 'publications') as db, read_archive(self._root / 'events') as events):
             cycles = cycle_rows(events, profile['account_id'])
             history_by_revision = event_rows(events, None, include_unlinked=bool(company))
             runtime = runtime_rows(db, None)
-            for key, history, result in archive_news(self._root, runtime, history_by_revision):
-                current = history[-1]
-                bindings = {link['company_id']: link for link in current['links']}
-                linked_companies.update(bindings)
-                assessments: dict[str, dict[str, Any]] = {}
-                agent_proposal = result.get('proposal') or {}
-                if company in bindings and agent_proposal.get('company_id') == company:
-                    assessments.update({check['contract_id']: check | {'at': result['at']}
-                                        for check in agent_proposal.get('assessments', [])})
-                directory = self._root / 'decisions' / key
-                if bindings.keys() - companies.keys():
-                    saved_catalog = artifact(directory / 'route' / 'catalog.json')
-                    for owner in bindings.keys() - companies.keys():
-                        if owner in saved_catalog:
-                            companies[owner] = fields(saved_catalog[owner], 'names', 'tickers')
-                selection = artifact(directory / 'instrument.json').get('selected')
-                related_contracts = set()
-                if selection:
-                    remember_contract(contracts, selection)
-                    related_contracts.add(selection['contract_id'])
-                row = summary(key, current, result, related_contracts)
-                decisions.append(row)
-                if company in bindings:
-                    binding = fields(bindings[company], 'kind', 'basis', 'score', 'confidence')
-                    publications.append(company_edition(row, current, binding, list(assessments.values())))
+            decisions, publications, linked_companies = self._linked_news(
+                company, runtime, history_by_revision, companies, contracts,
+            )
             if not company:
-                linked = {row['revision'] for row in decisions}
-                for telegram in telegram_rows(db):
-                    key = telegram['revision']
-                    if key not in linked:
-                        publication, result = runtime.get(key) or (json.loads(telegram['publication']), {})
-                        decisions.append(summary(key, {'publication': publication, 'links': []},
-                                                 {'status': telegram['status']} | result, set()))
+                self._add_unlinked_news(db, runtime, decisions)
             if publications:
-                event_ids = {row['event_id'] for row in publications if row['event_id']}
-                revisions = {row['revision'] for row in publications}
-                for key, history in history_by_revision.items():
-                    if REVISION.fullmatch(key) and key not in revisions and history and history[-1]['event_id'] in event_ids:
-                        current = history[-1]
-                        publications.append(company_edition(summary(key, current, {}, set()), current, None, []))
-            for cycle in cycles:
-                terms = cycle['terms']
-                contract_id = terms['contract_id']
-                owner = contracts.setdefault(contract_id, {'company_id': terms.get('company_id'), 'ticker': None})
-                if events is None or not company or owner['company_id'] != company:
-                    continue
-                intents: dict[str, dict[str, Any]] = {}
-                for step in journal_events(events, cycle['id']):
-                    details = step['details']
-                    operation = details.get('operation_id')
-                    if step['kind'] == 'intent':
-                        order = {'id': operation, 'contract_id': contract_id, 'action': details['action'],
-                                 'at': step['at'], 'status': 'intent'}
-                        intents[operation] = order
-                        orders.append(order)
-                    elif operation in intents:
-                        intents[operation]['status'] = step['kind']
+                self._add_related_editions(history_by_revision, publications)
+            orders = self._order_history(events, cycles, company, contracts)
         for instrument in contracts.values():
             if company_id := instrument.get('company_id'):
                 linked_companies.add(company_id)

@@ -14,9 +14,11 @@ from news_futures.storage.contracts import EventStore, PublicationStore
 from news_futures.trading.risk import reserve_entry
 from news_futures.common.errors import Rejected
 from news_futures.schemas.company import CompanyProposal, EntryReason
-from news_futures.trading.execution import TRADE_STATE, TradeState, close_requests, protection_matches, reconciled_fills
-from news_futures.trading.sizing import MAX_RISK_DATA_AGE, fresh
-from news_futures.trading.terms import CloseIntent, EntryReservation, RiskSnapshot
+from news_futures.trading.execution import (
+    TRADE_STATE, TradeState, close_requests, preserves_confirmed_fills, protection_matches, reconciled_fills,
+    safe_entry_fill, stop_loss_matches,
+)
+from news_futures.trading.terms import CloseIntent, EntryReservation
 
 
 SANDBOX_SOURCES = ('sandbox', 'sandbox_mcp')
@@ -159,6 +161,18 @@ class SandboxExecutor:
                          quantity=manual.quantity, side=manual.side, contract_id=manual.contract_id)
         return self._advance(entry, operations, close=True, observation=state) | {'manual': 'accepted'}
 
+    def _read_trade_state(
+        self, entry: EntryReservation, operations: dict[str, str], receipts: dict[str, str | None],
+    ) -> TradeState | str:
+        try:
+            observed = self.broker.read_trade(entry, dict(operations), receipts)
+        except Exception:
+            return 'broker_read_unavailable'
+        try:
+            return TRADE_STATE.validate_python(observed)
+        except ValidationError:
+            return 'invalid_broker_state'
+
     def _advance(
         self, entry: EntryReservation, operations: dict[str, str], *, close: bool,
         observation: TradeState | None = None,
@@ -175,14 +189,10 @@ class SandboxExecutor:
         while True:
             receipts = self.trades.evidence(entry.id).receipts
             if observation is None:
-                try:
-                    observed = self.broker.read_trade(entry, dict(operations), receipts)
-                except Exception:
-                    return self._finish(entry, 'blocked', 'broker_read_unavailable')
-                try:
-                    state = TRADE_STATE.validate_python(observed)
-                except ValidationError:
-                    return self._finish(entry, 'blocked', 'invalid_broker_state')
+                read = self._read_trade_state(entry, operations, receipts)
+                if isinstance(read, str):
+                    return self._finish(entry, 'blocked', read)
+                state = read
             else:
                 state, observation = observation, None
             self._log(entry, 'reconciliation', state=asdict(state))
@@ -200,7 +210,7 @@ class SandboxExecutor:
             fills = reconciled_fills(entry, state)
             if close and active and not native_exit and (
                 not state.settled or state.other_exposure or state.active_orders
-                or fills is None or any(fills[1].get(order_id) != fill for order_id, fill in confirmed.items())
+                or fills is None or not preserves_confirmed_fills(confirmed, fills[1])
             ):
                 return self._finish(entry, 'blocked', 'unresolved_broker_state')
             if active and (native_exit or close) and not cancel_attempted:
@@ -220,19 +230,15 @@ class SandboxExecutor:
             if fills is None:
                 return self._finish(entry, 'blocked', 'fills_and_position_disagree')
             remaining, current = fills
-            if any(current.get(order_id) != fill for order_id, fill in confirmed.items()):
+            if not preserves_confirmed_fills(confirmed, current):
                 return self._finish(entry, 'blocked', 'confirmed_fills_changed')
             if current != confirmed:
                 self._log(entry, 'confirmed_fills', fills=current)
                 confirmed = current
             if not remaining and not active:
                 return self._finish(entry, 'closed' if state.entry else 'no_fill')
-            sign = 1 if entry.side == 'long' else -1
-            safe_fill = (state.entry is not None
-                         and sign * state.entry.price_points <= sign * entry.entry_price
-                         and min(entry.stop_loss, entry.take_profit) < state.entry.price_points
-                         < max(entry.stop_loss, entry.take_profit))
-            if remaining and not close and safe_fill and 'cancel_protection' not in operations:
+            if (remaining and not close and safe_entry_fill(entry, state.entry)
+                    and 'cancel_protection' not in operations):
                 if protection_matches(entry, remaining, active):
                     return self._finish(entry, 'protected')
                 if not state.exits and not operations.keys() & {'sl', 'tp', 'protect'}:
@@ -240,7 +246,7 @@ class SandboxExecutor:
                                lambda key: self.broker.protect(entry, key, remaining, 'sl'), lots=remaining)
                     continue
                 if (not state.exits and 'sl' in operations and 'tp' not in operations
-                        and protection_matches(entry, remaining, active, stop_loss_only=True)):
+                        and stop_loss_matches(entry, remaining, active)):
                     self._send(entry, operations, 'tp',
                                lambda key: self.broker.protect(entry, key, remaining, 'tp'), lots=remaining)
                     continue

@@ -86,6 +86,29 @@ class ChannelCollector:
         if self._source is not None and self._source.channel_id == channel_id:
             self._wake.set()
 
+    async def _initialize_cursor(self, source: Source) -> dict[str, Any]:
+        pts = await self._transport.current_pts(source)
+        until = utc_now()
+        since = until - timedelta(days=7)
+        history = await self._transport.history(source, since, until)
+        history.sort(key=lambda item: item.edited_at or item.published_at)
+        self._archive.save_batch(
+            source.id, pts, history, historical=self._live_since is None, checked_at=until,
+            history_since=since, history_before=self._live_since,
+            notices=('initial_history_available_only_7_days', 'prior_and_intermediate_editions_unavailable'),
+        )
+        state = self._archive.cursor(source.id)
+        assert state is not None
+        return state
+
+    async def _recover_history(
+        self, source: Source, history_since: str, publications: list[Publication],
+    ) -> tuple[int, list[Publication]]:
+        # Snapshot before scanning, so updates during recovery remain replayable.
+        pts = await self._transport.current_pts(source)
+        history = await self._transport.history(source, datetime.fromisoformat(history_since), utc_now())
+        return pts, sorted(history + publications, key=lambda item: item.edited_at or item.published_at)
+
     async def collect(self) -> int:
         if self._source is None:
             self._source = await self._transport.resolve(self._username)
@@ -93,30 +116,16 @@ class ChannelCollector:
         self._wake.clear()
         state = self._archive.cursor(source.id)
         if state is None:
-            pts = await self._transport.current_pts(source)
-            until = utc_now()
-            since = until - timedelta(days=7)
-            history = await self._transport.history(source, since, until)
-            history.sort(key=lambda item: item.edited_at or item.published_at)
-            self._archive.save_batch(
-                source.id, pts, history, historical=self._live_since is None, checked_at=until,
-                history_since=since, history_before=self._live_since,
-                notices=('initial_history_available_only_7_days', 'prior_and_intermediate_editions_unavailable'),
-            )
-            state = self._archive.cursor(source.id)
-            assert state is not None
+            state = await self._initialize_cursor(source)
         while True:
             requested_at = utc_now()
             difference = await self._transport.difference(source, state['pts'])
             notices: tuple[str, ...] = ()
             publications = difference.publications
             if difference.too_long:
-                # Snapshot before scanning, so updates during recovery remain replayable.
-                pts = await self._transport.current_pts(source)
-                history = await self._transport.history(
-                    source, datetime.fromisoformat(state['history_since']), utc_now(),
+                pts, publications = await self._recover_history(
+                    source, state['history_since'], publications,
                 )
-                publications = sorted(history + publications, key=lambda item: item.edited_at or item.published_at)
                 notices = ('channel_difference_too_long', 'history_available_only',
                            'intermediate_editions_and_deleted_posts_unrecoverable')
             else:
