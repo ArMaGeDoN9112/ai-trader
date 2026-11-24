@@ -14,8 +14,8 @@ from psycopg.types.json import Jsonb
 
 from news_futures.agents.decisions import news_record
 from news_futures.agents.schemas import EventEvidence
-from news_futures.agents.analysis import AgentLimits, run_analysis
-from news_futures.schemas.contracts import Review, RoleSettings
+from news_futures.agents.analysis import AgentLimits, AnalysisRun
+from news_futures.schemas.contracts import Review, RoleSettings, Settings
 from news_futures.storage.checkpoints import checkpoint_serializer, checkpoints, migrate_model_paths
 from news_futures.storage.database import connect, transaction
 from news_futures.storage.events import EventArchive
@@ -112,13 +112,14 @@ class CheckpointLayoutTest(TestCase):
               EventArchive(self.directory / 'events') as events,
               patch('news_futures.agents.analysis.utc_now', return_value=now)):
             for _ in range(2):
-                outcome = run_analysis(
+                outcome = AnalysisRun(
                     directory, fixture['revision'], event, 'sandbox-account', {'control-future': 'sber'},
                     events, broker.read_market, lambda: None, lambda: None, saver,
+                    Settings.model_validate_json((directory / 'review.json').read_bytes()),
                     RoleSettings(model='test/coordinator'), AgentLimits(), endpoint.model,
                     deadline=now + timedelta(seconds=30), read_candles=broker.read_candles,
                     read_comparison=broker.read_comparison, received_at=now - timedelta(seconds=3),
-                )
+                ).run()
                 self.assertEqual(outcome.status, 'candidate')
         with patch('news_futures.dataflows.catalog.utc_now', return_value=now):
             proposal, identity, _, _ = read_approval(directory / 'tool-agent')

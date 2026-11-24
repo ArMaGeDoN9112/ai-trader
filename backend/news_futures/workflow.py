@@ -21,7 +21,7 @@ from news_futures.agents.decisions import news_record
 from news_futures.agents.events import match_route
 from news_futures.agents.routing import DecisionsSettings, route_publication, select_contract
 from news_futures.agents.schemas import EventEvidence
-from news_futures.agents.analysis import TEAM_DIRECTORY, run_analysis
+from news_futures.agents.analysis import AnalysisRun, TEAM_DIRECTORY
 from news_futures.common.artifact_paths import market_path
 from news_futures.config import RuntimeSettings
 from news_futures.brokers.contracts import MarketReading, NoSupportedFutures, ReadCandles, ReadComparison, ReadMarket
@@ -30,7 +30,7 @@ from news_futures.storage.contracts import EventStore, PublicationStore, Runtime
 from news_futures.common.artifacts import move_artifact, replace_json
 from news_futures.common.errors import RuntimeErrorInfo, Rejected, error_code
 from news_futures.schemas.company import OpenPosition
-from news_futures.schemas.contracts import RoleSettings
+from news_futures.schemas.contracts import RoleSettings, Settings
 from news_futures.dataflows.publications import TEST_SOURCE, publication_digest, utc_now
 from news_futures.trading.sizing import MAX_NEWS_AGE
 
@@ -242,13 +242,14 @@ class RevisionWorkflow:
                 if self.stop.is_set():
                     raise Shutdown
 
-            outcome = run_analysis(
+            outcome = AnalysisRun(
                 self.directory, self.revision, event, self.settings.account_id, {uid: self.contracts[uid]}, events,
                 lambda contract, timeout: self._observe(contract, timeout, current), current,
-                check_stop, checkpointer, self.settings.coordinator,
+                check_stop, checkpointer, Settings.model_validate_json((self.directory / 'review.json').read_bytes()),
+                self.settings.coordinator,
                 self.settings.agent_limits, self._chat, deadline=self.deadline, read_candles=self.read_candles, read_comparison=self.read_comparison,
                 received_at=datetime.fromisoformat(self.publication['received_at']),
-            )
+            ).run()
             result: NewsState = {'status': outcome.status, 'reason': outcome.reason}
             if outcome.proposal is not None:
                 result['proposal'] = outcome.proposal.model_dump(mode='json')

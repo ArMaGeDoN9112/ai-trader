@@ -94,49 +94,64 @@ class AgentLimits(Contract):
     news_bytes: int = Field(default=5000, gt=0)
 
 
-def run_analysis(
-    directory: Path, revision: str, event: EventEvidence, account_id: str, contracts: dict[str, str],
-    events: EventStore, read_market: ReadMarket,
-    check_current: Callable[[], str | None], check_stop: Callable[[], None],
-    checkpointer: BaseCheckpointSaver[str], coordinator: RoleSettings | None, limits: AgentLimits,
-    model_factory: ChatModel, *, deadline: datetime, read_candles: ReadCandles,
-    read_comparison: ReadComparison, received_at: datetime,
-) -> AgentOutcome:
-    settings = Settings.model_validate_json((directory / 'review.json').read_bytes())
-    lead = coordinator or settings.analyst
-    trigger, publication = event.summary(), event.publication
-    directory = directory / TEAM_DIRECTORY
-    directory.mkdir(exist_ok=True)
-    version = publication_digest({'prompts': [COORDINATOR_SYSTEM, ANALYST_SYSTEM, CRITIC_SYSTEM],
-                                  'limits': limits.model_dump(mode='json'),
-                                  'tools': [schema.model_json_schema() for schema in (*TOOLS.values(), AnalystAnswer)],
-                                  'roles': settings.model_dump(mode='json'), 'coordinator': lead.model_dump(mode='json')})
+class AnalysisRun:
+    def __init__(
+        self, directory: Path, revision: str, event: EventEvidence, account_id: str, contracts: dict[str, str],
+        events: EventStore, read_market: ReadMarket,
+        check_current: Callable[[], str | None], check_stop: Callable[[], None],
+        checkpointer: BaseCheckpointSaver[str], settings: Settings, coordinator: RoleSettings | None, limits: AgentLimits,
+        model_factory: ChatModel, *, deadline: datetime, read_candles: ReadCandles,
+        read_comparison: ReadComparison, received_at: datetime,
+    ) -> None:
+        self.revision = revision
+        self.event = event
+        self.account_id = account_id
+        self.contracts = contracts
+        self.events = events
+        self.read_market = read_market
+        self.check_current = check_current
+        self.check_stop = check_stop
+        self.checkpointer = checkpointer
+        self.limits = limits
+        self.model_factory = model_factory
+        self.deadline = deadline
+        self.read_candles = read_candles
+        self.read_comparison = read_comparison
+        self.received_at = received_at
+        self.settings = settings
+        self.lead = coordinator or self.settings.analyst
+        self.trigger, self.publication = event.summary(), event.publication
+        self.directory = directory / TEAM_DIRECTORY
+        self.directory.mkdir(exist_ok=True)
+        self.version = publication_digest({'prompts': [COORDINATOR_SYSTEM, ANALYST_SYSTEM, CRITIC_SYSTEM],
+                                      'limits': limits.model_dump(mode='json'),
+                                      'tools': [schema.model_json_schema() for schema in (*TOOLS.values(), AnalystAnswer)],
+                                      'roles': self.settings.model_dump(mode='json'), 'coordinator': self.lead.model_dump(mode='json')})
+        self.invocation_deadline = min(deadline, utc_now() + timedelta(seconds=limits.run_seconds))
 
-    def trace(state: AgentState) -> None:
-        result = AgentTrace(revision=revision, strategy='tool_agent', version=version, account_id=account_id,
+    def _trace(self, state: AgentState) -> None:
+        result = AgentTrace(revision=self.revision, strategy='tool_agent', version=self.version, account_id=self.account_id,
                             outcome=state.outcome, calls=state.calls)
-        replace_json(directory / 'trace.json', result.model_dump(mode='json', exclude_unset=True))
+        replace_json(self.directory / 'trace.json', result.model_dump(mode='json', exclude_unset=True))
 
-    invocation_deadline = min(deadline, utc_now() + timedelta(seconds=limits.run_seconds))
-
-    def limit(state: AgentState) -> int:
-        check_stop()
-        expires = invocation_deadline if publication.source == TEST_SOURCE else min(deadline, state.deadline)
+    def _limit(self, state: AgentState) -> int:
+        self.check_stop()
+        expires = self.invocation_deadline if self.publication.source == TEST_SOURCE else min(self.deadline, state.deadline)
         remaining = int((expires - utc_now()).total_seconds() * 1000)
         if remaining <= 0:
             raise RuntimeErrorInfo('agent_deadline')
         return remaining
 
-    def invoke(state: AgentState, role: RoleSettings, messages: list[BaseMessage], record: AgentCall,
+    def _invoke(self, state: AgentState, role: RoleSettings, messages: list[BaseMessage], record: AgentCall,
                schema: type[Contract], reads: list[type[Contract]] | None = None) -> AIMessage:
-        timeout = min(role.timeout_ms, limits.call_timeout_ms, limit(state))
+        timeout = min(role.timeout_ms, self.limits.call_timeout_ms, self._limit(state))
         # shortcut: UTF-8 bytes bound model input conservatively until provider token estimates are available.
         schema_json = schema.model_json_schema()
         input_size = len(encoded(messages_to_dict(messages)).encode()) + len(encoded([schema_json, *(tool.model_json_schema() for tool in reads or [])]).encode())
-        remaining = limits.output_budget - state.output_used
-        if state.input_used + input_size > limits.input_budget or remaining <= 0:
+        remaining = self.limits.output_budget - state.output_used
+        if state.input_used + input_size > self.limits.input_budget or remaining <= 0:
             raise RuntimeErrorInfo('agent_budget')
-        model = model_factory(role.model_copy(update={'timeout_ms': timeout, 'max_tokens': min(remaining, role.max_tokens)}))
+        model = self.model_factory(role.model_copy(update={'timeout_ms': timeout, 'max_tokens': min(remaining, role.max_tokens)}))
         record.requested_model = role.model
         if reads is None:
             response = model.with_structured_output(
@@ -160,8 +175,8 @@ def run_analysis(
         state.input_used += usage['input_tokens'] if usage and usage['input_tokens'] else input_size
         output_size = len(encoded(raw.tool_calls or raw.content).encode())
         state.output_used += usage['output_tokens'] if usage and usage['output_tokens'] else output_size
-        limit(state)
-        if state.input_used > limits.input_budget or state.output_used > limits.output_budget:
+        self._limit(state)
+        if state.input_used > self.limits.input_budget or state.output_used > self.limits.output_budget:
             raise RuntimeErrorInfo('agent_budget')
         if (metadata.get('model_name') != role.model or raw.invalid_tool_calls
                 or raw.additional_kwargs.get('refusal')):
@@ -173,10 +188,10 @@ def run_analysis(
             raise RuntimeErrorInfo('invalid_model_response')
         return raw
 
-    def coordinate(state: AgentState, record: AgentCall) -> None:
-        data = CoordinatorInput(publication=publication, event=trigger, contracts=contracts)
+    def _coordinate(self, state: AgentState, record: AgentCall) -> None:
+        data = CoordinatorInput(publication=self.publication, event=self.trigger, contracts=self.contracts)
         record.input = data
-        raw = invoke(state, lead, [SystemMessage(COORDINATOR_SYSTEM), HumanMessage(encoded(data))], record, Assignment)
+        raw = self._invoke(state, self.lead, [SystemMessage(COORDINATOR_SYSTEM), HumanMessage(encoded(data))], record, Assignment)
         assignment = Assignment.model_validate_json(json_content(raw))
         record.output = assignment
         if assignment.status != 'delegate':
@@ -186,32 +201,33 @@ def run_analysis(
                                          reason=assignment.reason)
             return
         company = assignment.company_id
-        if company is None or company not in contracts.values():
+        if company is None or company not in self.contracts.values():
             raise RuntimeErrorInfo('unknown_company')
         state.company_id = company
-        task = AnalystTask(publication=publication, event=trigger, company_id=company, question=assignment.reason,
-                           contracts=[uid for uid, owner in contracts.items() if owner == company])
+        task = AnalystTask(publication=self.publication, event=self.trigger, company_id=company, question=assignment.reason,
+                           contracts=[uid for uid, owner in self.contracts.items() if owner == company])
         state.messages = [SystemMessage(ANALYST_SYSTEM), HumanMessage(encoded(task))]
         record.handoff_to = 'analyst'
 
-    def fresh(timestamp: datetime) -> bool:
+    @staticmethod
+    def _fresh(timestamp: datetime) -> bool:
         return timedelta() <= utc_now() - timestamp <= MAX_SNAPSHOT_AGE
 
-    def company_news(args: get_company_news, key: str) -> NewsObservation:
-        rows = event_report(events, args.company_id, through_decision=event.decision_id)['context']
+    def _company_news(self, args: get_company_news, key: str) -> NewsObservation:
+        rows = event_report(self.events, args.company_id, through_decision=self.event.decision_id)['context']
         matches: list[EventEvidence] = []
         for row in sorted(rows, key=lambda row: (row['kind'] == 'repeat', -row['decision_id'])):
-            if row['revision'] == revision:
+            if row['revision'] == self.revision:
                 continue
             item = EventEvidence.model_validate(news_record(row))
-            if (len(matches) >= limits.news_limit
-                    or len(encoded([match.model_dump(mode='json') for match in (*matches, item)]).encode()) > limits.news_bytes):
+            if (len(matches) >= self.limits.news_limit
+                    or len(encoded([match.model_dump(mode='json') for match in (*matches, item)]).encode()) > self.limits.news_bytes):
                 break
             matches.append(item)
         return NewsObservation(company_id=args.company_id, news=matches, observation_id=key)
 
-    def market_context(state: AgentState, args: get_market_context) -> MarketObservation:
-        reading = read_market(args.contract_id, min(limits.call_timeout_ms, limit(state)) / 1000)
+    def _market_context(self, state: AgentState, args: get_market_context) -> MarketObservation:
+        reading = self.read_market(args.contract_id, min(self.limits.call_timeout_ms, self._limit(state)) / 1000)
         snapshot, observation = reading.snapshot, reading.observation
         if snapshot.position:
             raise RuntimeErrorInfo('position_already_open')
@@ -219,7 +235,7 @@ def run_analysis(
         if instrument.company_id != state.company_id:
             raise RuntimeErrorInfo('invalid_market_context')
         account = AccountBalance.model_validate(snapshot.account.model_dump(exclude={'id'}))
-        if not fresh(instrument.market.observed_at) or not fresh(account.observed_at):
+        if not self._fresh(instrument.market.observed_at) or not self._fresh(account.observed_at):
             raise RuntimeErrorInfo('stale_market_context')
         book = instrument.market.order_book
         spread = round(book.ask.price - book.bid.price, 9) if book and book.bid and book.ask else None
@@ -228,32 +244,32 @@ def run_analysis(
                                  limit_sell_available=observation.limit_sell_available, observation_id=observation.id,
                                  spread_points=spread)
 
-    def market_window() -> tuple[datetime, datetime, datetime]:
-        published_at = datetime.fromisoformat(publication.published_at)
+    def _market_window(self) -> tuple[datetime, datetime, datetime]:
+        published_at = datetime.fromisoformat(self.publication.published_at)
         now = utc_now()
-        if not published_at <= received_at <= now:
+        if not published_at <= self.received_at <= now:
             raise RuntimeErrorInfo('invalid_reaction_timing')
         end = now.replace(second=0, microsecond=0)
         start = published_at.replace(second=0, microsecond=0) - REACTION_BASELINE
         return published_at, start, end
 
-    def market_reaction(state: AgentState, uid: str, key: str) -> ReactionObservation:
-        published_at, start, end = market_window()
-        candles = read_candles(uid, start, end, min(limits.call_timeout_ms, limit(state)) / 1000)
+    def _market_reaction(self, state: AgentState, uid: str, key: str) -> ReactionObservation:
+        published_at, start, end = self._market_window()
+        candles = self.read_candles(uid, start, end, min(self.limits.call_timeout_ms, self._limit(state)) / 1000)
 
-        return candle_reaction(candles, uid=uid, company=contracts[uid], key=key,
-                               published_at=published_at, received_at=received_at, end=end)
+        return candle_reaction(candles, uid=uid, company=self.contracts[uid], key=key,
+                               published_at=published_at, received_at=self.received_at, end=end)
 
-    def analyst(state: AgentState, record: AgentCall) -> None:
-        if state.turns >= limits.max_turns:
+    def _analyst(self, state: AgentState, record: AgentCall) -> None:
+        if state.turns >= self.limits.max_turns:
             raise RuntimeErrorInfo('agent_budget')
         state.turns += 1
         assert state.company_id is not None
         completed_reads = {call.tool for call in state.calls if call.status in ('completed', 'cached')}
         available = {name: schema for name, schema in TOOLS.items()
-                     if state.reads < limits.max_reads and name not in completed_reads}
+                     if state.reads < self.limits.max_reads and name not in completed_reads}
         state.messages[0] = SystemMessage(ANALYST_SYSTEM)
-        raw = invoke(state, settings.analyst, state.messages, record, AnalystAnswer, list(available.values()))
+        raw = self._invoke(state, self.settings.analyst, state.messages, record, AnalystAnswer, list(available.values()))
         call = raw.tool_calls[0]
         if call['name'] != AnalystAnswer.__name__:
             if call['name'] not in available:
@@ -273,7 +289,7 @@ def run_analysis(
         extra = [item for item in observations if isinstance(item, (
             EventVersionsObservation, ComparisonObservation, CalendarObservation,
         ))]
-        context = ProposalContext(publication=publication, event=trigger, affected_company_ids=[state.company_id],
+        context = ProposalContext(publication=self.publication, event=self.trigger, affected_company_ids=[state.company_id],
                                   candidates=list(instruments.values()),
                                   related_news=list(news.values()), account=account, position=None, entry_reason=None,
                                   market_reaction=reaction, extra_evidence=extra)
@@ -296,10 +312,10 @@ def run_analysis(
             item.limit_buy_available if proposal.side == 'long' else item.limit_sell_available
         ) for item in market):
             raise RuntimeErrorInfo('market_not_available')
-        if not fresh(instruments[proposal.contract_id].market.observed_at) or not fresh(account.observed_at):
+        if not self._fresh(instruments[proposal.contract_id].market.observed_at) or not self._fresh(account.observed_at):
             raise RuntimeErrorInfo('stale_market_context')
         payload = proposal.model_dump(mode='json')
-        identity = publication_digest({'revision': revision, 'account_id': account_id,
+        identity = publication_digest({'revision': self.revision, 'account_id': self.account_id,
                                        'context': context.model_dump(mode='json'), 'proposal': payload})
         if state.proposal and state.proposal.id == identity:
             raise RuntimeErrorInfo('unchanged_proposal')
@@ -307,13 +323,13 @@ def run_analysis(
         state.proposal = record.output = IdentifiedProposal.model_validate(payload | {'id': identity})
         record.handoff_to = 'critic'
 
-    def critic(state: AgentState, record: AgentCall) -> None:
+    def _critic(self, state: AgentState, record: AgentCall) -> None:
         proposal, context = state.proposal, state.context
         assert proposal is not None and context is not None
         state.reviews += 1
         data = CriticTask(context=context, proposal=proposal)
         record.input = data
-        raw = invoke(state, settings.critic, [
+        raw = self._invoke(state, self.settings.critic, [
             SystemMessage(CRITIC_SYSTEM), HumanMessage(encoded(data)),
         ], record, Review)
         result = Review.model_validate_json(json_content(raw))
@@ -323,29 +339,29 @@ def run_analysis(
         state.review = record.output = result
         if result.approved:
             instrument = next(item for item in context.candidates if item.contract_id == proposal.contract_id)
-            if context.account is None or not fresh(instrument.market.observed_at) or not fresh(context.account.observed_at):
+            if context.account is None or not self._fresh(instrument.market.observed_at) or not self._fresh(context.account.observed_at):
                 raise RuntimeErrorInfo('stale_market_context')
             state.outcome = AgentOutcome(status='candidate', reason=proposal.reason,
                                          proposal=proposal, critic_status='approved',
                                          observation_id=instrument.market_observation_id)
-        elif state.reviews >= limits.max_reviews:
+        elif state.reviews >= self.limits.max_reviews:
             state.outcome = AgentOutcome(status='rejected', reason=result.reason, critic_status='rejected')
         else:
             feedback = RevisionFeedback(proposal=proposal, review=result)
             state.messages.append(HumanMessage(encoded(feedback), name='critic'))
             record.handoff_to = 'analyst'
 
-    def read_tool(state: AgentState, parsed: Contract, key: str) -> ToolObservation:
+    def _read_tool(self, state: AgentState, parsed: Contract, key: str) -> ToolObservation:
         if isinstance(parsed, get_company_news):
             if parsed.company_id != state.company_id:
                 raise RuntimeErrorInfo('unknown_company')
-            return company_news(parsed, key)
+            return self._company_news(parsed, key)
         if isinstance(parsed, get_event_versions):
             assert state.company_id is not None
-            return event_versions(events.history(through_decision=event.decision_id), event, state.company_id, key)
+            return event_versions(self.events.history(through_decision=self.event.decision_id), self.event, state.company_id, key)
         if isinstance(parsed, get_upcoming_events):
             assert state.company_id is not None
-            calendar = EventCalendar.model_validate_json((directory.parent / 'events-calendar.json').read_bytes())
+            calendar = EventCalendar.model_validate_json((self.directory.parent / 'events-calendar.json').read_bytes())
             now = utc_now()
             return CalendarObservation(company_id=state.company_id, observation_id=key,
                                        checked_on=calendar.checked_on, through=now + timedelta(days=45),
@@ -353,18 +369,18 @@ def run_analysis(
                                        events=calendar.upcoming(state.company_id, now))
         assert isinstance(parsed, (get_market_context, get_market_reaction, compare_market))
         uid = parsed.contract_id
-        if contracts.get(uid) != state.company_id:
+        if self.contracts.get(uid) != state.company_id:
             raise RuntimeErrorInfo('unknown_contract')
         if isinstance(parsed, get_market_context):
-            return market_context(state, parsed)
+            return self._market_context(state, parsed)
         if isinstance(parsed, get_market_reaction):
-            return market_reaction(state, uid, key)
-        published_at, start, end = market_window()
-        series = read_comparison(uid, start, end, min(limits.call_timeout_ms, limit(state)) / 1000)
-        return compare_candles(series, company=contracts[uid], key=key, published_at=published_at,
-                                 received_at=received_at, end=end)
+            return self._market_reaction(state, uid, key)
+        published_at, start, end = self._market_window()
+        series = self.read_comparison(uid, start, end, min(self.limits.call_timeout_ms, self._limit(state)) / 1000)
+        return compare_candles(series, company=self.contracts[uid], key=key, published_at=published_at,
+                                 received_at=self.received_at, end=end)
 
-    def tool_turn(state: AgentState, record: AgentCall) -> None:
+    def _tool_turn(self, state: AgentState, record: AgentCall) -> None:
         state.reads += 1
         request = state.pending
         assert request is not None
@@ -384,18 +400,18 @@ def run_analysis(
                 output = state.observations[key]
                 record.status = 'cached'
             else:
-                output = read_tool(state, parsed, key)
-                limit(state)
+                output = self._read_tool(state, parsed, key)
+                self._limit(state)
                 state.observations[key] = output
             record.output = output
         except (NoSupportedFutures, Rejected) as error:
-            check_stop()
+            self.check_stop()
             reason = str(error)
             record.status, record.output = 'skipped', SkippedStep(reason=reason)
             state.outcome = AgentOutcome(status='skipped', reason=reason)
             return
         except Exception as error:
-            check_stop()
+            self.check_stop()
             record.status, record.error = 'failed', error_code(error)
             output = ToolError(error=record.error)
         state.messages.extend([
@@ -403,7 +419,7 @@ def run_analysis(
             ToolMessage(content=encoded(output), tool_call_id=request.id),
         ])
 
-    def audited(checkpoint: AgentCheckpoint, kind: str,
+    def _audited(self, checkpoint: AgentCheckpoint, kind: str,
                 run: Callable[[AgentState, AgentCall], None]) -> Command[str]:
         state = AgentState.model_validate_json(checkpoint['state'])
         requested = state.pending.name if state.pending else None
@@ -412,15 +428,15 @@ def run_analysis(
         record = AgentCall(id=str(len(state.calls) + 1), kind=name, status='completed',
                            started_at=utc_now().isoformat())
         try:
-            limit(state)
+            self._limit(state)
             market_request = kind == 'tool' and requested == get_market_context.__name__
-            if reason := (None if market_request else check_current()):
+            if reason := (None if market_request else self.check_current()):
                 state.outcome = AgentOutcome(status='skipped', reason=reason)
                 record.status, record.output = 'skipped', SkippedStep(reason=reason)
             else:
                 run(state, record)
         except Exception as error:
-            check_stop()
+            self.check_stop()
             code = error_code(error)
             record.status, record.error = 'failed', code
             status: Literal['insufficient_data', 'failed'] = (
@@ -430,7 +446,7 @@ def run_analysis(
         record.at = utc_now().isoformat()
         record.latency_ms = round((perf_counter() - started) * 1000)
         state.calls.append(record)
-        trace(state)
+        self._trace(state)
         if state.outcome and state.outcome.status == 'failed':
             raise RuntimeErrorInfo(str(state.outcome.reason))
         if state.outcome:
@@ -441,33 +457,34 @@ def run_analysis(
             next_node = 'analyst'
         return Command(update={'state': state.model_dump_json(exclude_unset=True)}, goto=next_node)
 
-    graph: StateGraph[AgentCheckpoint, None, AgentCheckpoint, AgentCheckpoint] = StateGraph(AgentCheckpoint)
-    graph.add_node('coordinator', lambda state: audited(state, 'coordinator', coordinate), destinations=('analyst', END))
-    graph.add_node('tool_selection', lambda state: audited(state, 'analyst', analyst), destinations=('tool', 'critic', END))
-    graph.add_node('analyst', lambda state: audited(state, 'analyst', analyst), destinations=('tool', 'critic', END))
-    graph.add_node('critic', lambda state: audited(state, 'critic', critic), destinations=('analyst', END))
-    graph.add_node('tool', lambda state: audited(state, 'tool', tool_turn), destinations=('analyst', END))
-    graph.add_edge(START, 'coordinator')
-    compiled = graph.compile(checkpointer=checkpointer)
-    config: RunnableConfig = {
-        'configurable': {'thread_id': f'{revision}:{TEAM_DIRECTORY}'},
-        'recursion_limit': 3 + limits.max_turns + min(limits.max_reads, limits.max_turns) + limits.max_reviews,
-    }
-    saved = compiled.get_state(config)
-    if saved.parent_config and not saved.next:
-        previous_outcome = AgentState.model_validate_json(saved.values['state']).outcome
-        if previous_outcome and previous_outcome.status == 'failed':
-            config = compiled.update_state(saved.parent_config, None, as_node='__copy__')
-            saved = compiled.get_state(config)
-    if saved.created_at and not saved.next:
-        final = AgentState.model_validate_json(saved.values['state'])
-    else:
-        initial = AgentState(deadline=invocation_deadline)
-        result = compiled.invoke(None if saved.created_at else {'state': initial.model_dump_json()},
-                                 config, durability='sync')
-        final = AgentState.model_validate_json(result['state'])
-    assert final.outcome is not None
-    if final.outcome.status == 'candidate' and (reason := check_current()):
-        final.outcome = AgentOutcome(status='skipped', reason=reason)
-    trace(final)
-    return final.outcome
+    def run(self) -> AgentOutcome:
+        graph: StateGraph[AgentCheckpoint, None, AgentCheckpoint, AgentCheckpoint] = StateGraph(AgentCheckpoint)
+        graph.add_node('coordinator', lambda state: self._audited(state, 'coordinator', self._coordinate), destinations=('analyst', END))
+        graph.add_node('tool_selection', lambda state: self._audited(state, 'analyst', self._analyst), destinations=('tool', 'critic', END))
+        graph.add_node('analyst', lambda state: self._audited(state, 'analyst', self._analyst), destinations=('tool', 'critic', END))
+        graph.add_node('critic', lambda state: self._audited(state, 'critic', self._critic), destinations=('analyst', END))
+        graph.add_node('tool', lambda state: self._audited(state, 'tool', self._tool_turn), destinations=('analyst', END))
+        graph.add_edge(START, 'coordinator')
+        compiled = graph.compile(checkpointer=self.checkpointer)
+        config: RunnableConfig = {
+            'configurable': {'thread_id': f'{self.revision}:{TEAM_DIRECTORY}'},
+            'recursion_limit': 3 + self.limits.max_turns + min(self.limits.max_reads, self.limits.max_turns) + self.limits.max_reviews,
+        }
+        saved = compiled.get_state(config)
+        if saved.parent_config and not saved.next:
+            previous_outcome = AgentState.model_validate_json(saved.values['state']).outcome
+            if previous_outcome and previous_outcome.status == 'failed':
+                config = compiled.update_state(saved.parent_config, None, as_node='__copy__')
+                saved = compiled.get_state(config)
+        if saved.created_at and not saved.next:
+            final = AgentState.model_validate_json(saved.values['state'])
+        else:
+            initial = AgentState(deadline=self.invocation_deadline)
+            result = compiled.invoke(None if saved.created_at else {'state': initial.model_dump_json()},
+                                     config, durability='sync')
+            final = AgentState.model_validate_json(result['state'])
+        assert final.outcome is not None
+        if final.outcome.status == 'candidate' and (reason := self.check_current()):
+            final.outcome = AgentOutcome(status='skipped', reason=reason)
+        self._trace(final)
+        return final.outcome
