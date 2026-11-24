@@ -67,9 +67,7 @@ def checkpoint_serializer() -> JsonPlusSerializer:
 @contextmanager
 def checkpoints(path: Path) -> Iterator[PostgresSaver]:
     with connect(path) as db:
-        with exclusive_operation(path, 'checkpoint-setup') as acquired:
-            if not acquired:
-                raise RuntimeError('Concurrent checkpoint setup')
+        with exclusive_operation(path, 'checkpoint-setup', wait=True):
             with transaction(db):
                 initialize(db, path)
             connection = cast(Connection[dict[str, Any]], db.connection.driver_connection)

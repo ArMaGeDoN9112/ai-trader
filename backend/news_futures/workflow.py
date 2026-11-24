@@ -4,7 +4,6 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta
-from functools import partial
 import json
 from pathlib import Path
 from threading import Event
@@ -15,6 +14,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.runnables import RunnableConfig, RunnableLambda
 from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
+from pydantic import TypeAdapter
 
 from news_futures.agents.decisions import news_record
 from news_futures.agents.events import match_route
@@ -27,15 +27,21 @@ from news_futures.brokers.contracts import MarketReading, NoSupportedFutures, Re
 from news_futures.llm_clients.contracts import AnalysisModels, BatchDecision, Choose
 from news_futures.storage.contracts import EventStore, PublicationStore, RuntimeStorage
 from news_futures.common.artifacts import move_artifact, replace_json
-from news_futures.common.errors import Rejected, error_code
+from news_futures.common.errors import RuntimeErrorInfo, Rejected, error_code
 from news_futures.schemas.company import OpenPosition
 from news_futures.schemas.contracts import RoleSettings
-from news_futures.dataflows.publications import TEST_SOURCE, utc_now
+from news_futures.dataflows.publications import TEST_SOURCE, publication_digest, utc_now
 from news_futures.trading.sizing import MAX_NEWS_AGE
 
 
 class Shutdown(Exception):
     pass
+
+
+class StageFailure(RuntimeErrorInfo):
+    def __init__(self, stage: str, reason: str):
+        super().__init__(reason)
+        self.stage = stage
 
 
 class SignalExpired(Exception):
@@ -128,6 +134,26 @@ def analyze_news(
         replace_json(path, observation.model_dump(mode='json'))
         return reading
 
+    @contextmanager
+    def routing_decisions() -> Iterator[Choose]:
+        with models.decisions(transport=routing.transport, aggregator=routing.aggregator) as choose:
+            cache = directory / 'routing-responses'
+            cache.mkdir(exist_ok=True)
+            adapter = TypeAdapter(BatchDecision)
+
+            def saved_choice(model: str, questions: dict[str, Any], state: dict[str, Any], keys: dict[str, str], *,
+                             timeout: float) -> BatchDecision:
+                key = publication_digest(dict(model=model, questions=questions, state=state, keys=keys))
+                path = cache / f'{key}.json'
+                if path.exists():
+                    return adapter.validate_json(path.read_bytes())
+                response = choose(model, questions, state, keys, timeout=timeout)
+                if response.error is None:
+                    replace_json(path, adapter.dump_python(response, mode='json'))
+                return response
+
+            yield saved_choice
+
     def route(_: NewsState) -> NewsState:
         route_dir = directory / 'route'
         if route_dir.exists():
@@ -135,7 +161,7 @@ def analyze_news(
         position = current_position()
         routed = route_publication(routing, directory / 'publication.json',
                                    directory / 'catalog.json', route_dir,
-                                   decisions=partial(models.decisions, transport=routing.transport, aggregator=routing.aggregator),
+                                   decisions=routing_decisions,
                                    futures_catalog=directory / 'futures-catalog.json',
                                    position_company=contracts.get(position.contract_id) if position else None)
         if routed['status'] != 'completed':
@@ -247,11 +273,16 @@ def analyze_news(
             except Exception as error:
                 if stop.is_set():
                     raise Shutdown from error
-                updates = {'status': 'failed', 'reason': error_code(error)}
+                if stage != 'route' and utc_now() >= deadline:
+                    updates = {'status': 'skipped', 'reason': 'signal_deadline'}
+                else:
+                    updates = {'status': 'failed', 'reason': error_code(error)}
             updates.setdefault('stage', stage)
             note({'at': utc_now().isoformat(), 'started_at': started,
                   'status': updates.get('status', 'completed'), 'reason': updates.get('reason'),
                   **({'held_contract_id': updates['held_contract_id']} if 'held_contract_id' in updates else {})})
+            if updates.get('status') == 'failed':
+                raise StageFailure(updates['stage'], str(updates['reason']))
             return dict(updates)
         return RunnableLambda(invoke)
 
@@ -274,6 +305,9 @@ def analyze_news(
         with tracing_context(enabled=False):
             compiled = graph.compile(checkpointer=checkpointer)
             saved = compiled.get_state(config)
+            if saved.values.get('status') == 'failed' and saved.parent_config:
+                config = compiled.update_state(saved.parent_config, None, as_node='__copy__')
+                saved = compiled.get_state(config)
             if saved.created_at and not saved.next:
                 return cast(NewsState, saved.values)
             return cast(NewsState, compiled.invoke(

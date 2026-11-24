@@ -18,7 +18,7 @@ from news_futures.dataflows.publications import Publication, TEST_SOURCE, utc_no
 
 TEST_TEXT_LIMIT = 4000
 QUEUE_QUERY = """
-SELECT revision, publication, historical, revisions.ordinal, result
+SELECT revision, publication, historical, revisions.ordinal, result, delivery, delivery_token, quota_version, lane, available_at
 FROM revisions LEFT JOIN runtime_decisions USING (revision)
 WHERE NOT runtime_done AND revisions.status IN ('pending', 'context_only')
   AND (publication::json ->> 'change') != 'delete'
@@ -220,6 +220,19 @@ class Archive:
                 CREATE TABLE IF NOT EXISTS queue_pause (id INTEGER PRIMARY KEY CHECK (id = 1));
                 CREATE TABLE IF NOT EXISTS runtime_status (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL);
             """)
+            if not has_table(self.db, 'queue_controls'):
+                self.db.exec_driver_sql("""
+                    CREATE TABLE queue_controls (
+                        id int PRIMARY KEY, fresh int NOT NULL DEFAULT 1, history int NOT NULL DEFAULT 1,
+                        timeout_seconds int NOT NULL DEFAULT 60, applied jsonb
+                    );
+                    INSERT INTO queue_controls (id) VALUES (1);
+                    ALTER TABLE revisions ADD COLUMN delivery text NOT NULL DEFAULT 'ready',
+                        ADD COLUMN delivery_token text, ADD COLUMN lane text,
+                        ADD COLUMN available_at timestamptz NOT NULL DEFAULT 'epoch',
+                        ADD COLUMN attempts int NOT NULL DEFAULT 0,
+                        ADD COLUMN quota_version bigint;
+                """)
             if not has_table(self.db, 'runtime_queue_order'):
                 self.db.exec_driver_sql("""
                     ALTER TABLE revisions ADD COLUMN IF NOT EXISTS runtime_done boolean NOT NULL DEFAULT false;
@@ -236,38 +249,32 @@ class Archive:
     def save_result(self, result: dict[str, Any]) -> None:
         result['at'] = utc_now().isoformat()
         with transaction(self.db):
-            self.db.exec_driver_sql('''
-                INSERT INTO runtime_decisions VALUES (%s, %s)
-                ON CONFLICT (revision) DO UPDATE SET result = excluded.result
-            ''', (result['revision'], json.dumps(result)))
-            if result['status'] != 'processing':
-                self.db.exec_driver_sql('UPDATE revisions SET runtime_done = true WHERE revision = %s',
-                                        (result['revision'],))
+            self.write_result(result)
 
+    def write_result(self, result: dict[str, Any]) -> None:
+        self.db.exec_driver_sql('''
+            INSERT INTO runtime_decisions VALUES (%s, %s)
+            ON CONFLICT (revision) DO UPDATE SET result = excluded.result
+        ''', (result['revision'], json.dumps(result)))
+        if result['status'] != 'processing':
+            self.db.exec_driver_sql('UPDATE revisions SET runtime_done = true WHERE revision = %s',
+                                    (result['revision'],))
 
     def pending_revisions(self, after: int = 0, limit: int = 51) -> list[dict[str, Any]]:
         return queue_rows(self.db, after, limit)
 
-    def claim_next(self, mode: str) -> dict[str, Any] | None:
-        with transaction(self.db):
-            self.lock_writes()
-            if queue_paused(self.db):
-                return None
-            rows = self.pending_revisions(limit=1)
-            if not rows:
-                return None
-            row = rows[0]
-            publication = json.loads(row['publication'])
-            result = json.loads(row['result']) if row['result'] else {
-                'revision': row['revision'], 'mode': mode, 'publication_id': publication['id'],
-                'inputs_saved': False,
-            }
-            result.update(status='processing', at=utc_now().isoformat())
-            self.db.exec_driver_sql("""
-                INSERT INTO runtime_decisions(revision, result) VALUES (%s, %s)
-                ON CONFLICT (revision) DO UPDATE SET result = excluded.result
-            """, (row['revision'], json.dumps(result)))
-            return row | {'publication': publication, 'result': result}
+    def claim(self, row: dict[str, Any], mode: str) -> dict[str, Any]:
+        publication = json.loads(row['publication'])
+        result = json.loads(row['result']) if row['result'] else {
+            'revision': row['revision'], 'mode': mode, 'publication_id': publication['id'],
+            'inputs_saved': False,
+        }
+        result.update(status='processing', at=utc_now().isoformat())
+        self.db.exec_driver_sql("""
+            INSERT INTO runtime_decisions(revision, result) VALUES (%s, %s)
+            ON CONFLICT (revision) DO UPDATE SET result = excluded.result
+        """, (row['revision'], json.dumps(result)))
+        return row | {'publication': publication, 'result': result}
 
     def set_queue_paused(self, paused: bool) -> None:
         with transaction(self.db):
@@ -283,7 +290,7 @@ class Archive:
             return self.db.exec_driver_sql(f"""
                 UPDATE revisions SET status = 'removed' WHERE revision IN (
                     SELECT revision FROM ({QUEUE_QUERY}) AS queue WHERE revision = %s
-                    AND (result::json ->> 'status') IS DISTINCT FROM 'processing')
+                    AND delivery != 'running')
                 RETURNING revision
             """, (revision,)).first() is not None
 

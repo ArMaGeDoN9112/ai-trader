@@ -17,7 +17,7 @@ from news_futures.llm_clients.contracts import AnalysisModels
 from news_futures.storage.contracts import EventStore, RuntimePublications, RuntimeStorage
 from news_futures.trading.account import BrokerAccount
 from news_futures.trading.executor import SandboxExecutor
-from news_futures.workflow import Shutdown, analyze_news, signal_deadline
+from news_futures.workflow import analyze_news, signal_deadline
 from news_futures.common.artifacts import replace_json
 from news_futures.common.errors import error_code
 from news_futures.schemas.company import CompanyProposal, MinuteCandle, OpenPosition, SignalCandidate
@@ -41,12 +41,11 @@ class Runtime:
         self, settings: RuntimeSettings, reader: Callable[[str, str | None], BrokerReader],
         broker: Callable[[str, str | None], SandboxBroker] | None, *, models: AnalysisModels, storage: RuntimeStorage,
         read_limit: Callable[[float], AbstractContextManager[None]], run_id: str | None = None,
-        on_controls: Callable[..., None] | None = None, started_at: datetime | None = None, stop: Event | None = None,
+        on_controls: Callable[..., None] | None = None, stop: Event | None = None,
     ):
         self.settings = settings
         self.models = models
         self.read_limit = read_limit
-        self.started_at = started_at if started_at is not None else utc_now()
         self.account = BrokerAccount(settings.account_id, reader)
         self.broker = broker
         self.run_id = run_id
@@ -129,28 +128,6 @@ class Runtime:
             archive.save_broker_status(status, last_confirmed)
             print(json.dumps(status, ensure_ascii=False), flush=True)
 
-    def process(self) -> None:
-        settings = self.settings
-        with self.storage.publications() as archive:
-            while not self.stop.is_set() and (row := archive.claim_next(settings.mode)):
-                publication = row['publication']
-                result = row['result']
-                try:
-                    self.process_revision(archive, publication, result, historical=bool(row['historical']))
-                except Shutdown:
-                    break
-                except Exception as error:
-                    result.update(status='failed', reason=error_code(error))
-                if self.stop.is_set():
-                    break
-                if publication['source'] != TEST_SOURCE and result['status'] == 'failed':
-                    self.failed = True
-                result['latency_ms'] = round((utc_now() - datetime.fromisoformat(
-                    publication['received_at'],
-                )) / timedelta(milliseconds=1))
-                archive.save_result(result)
-                print(json.dumps(result, ensure_ascii=False), flush=True)
-
     def process_revision(self, archive: RuntimePublications, publication: dict[str, Any],
                          result: dict[str, Any], *, historical: bool = False) -> None:
         if 'queue_wait_ms' not in result and 'processing_started_at' not in result:
@@ -170,9 +147,9 @@ class Runtime:
         now = utc_now()
         result['deadline_at'] = deadline.isoformat()
         result.setdefault('queue_wait_ms', max(0, round((now - received_at).total_seconds() * 1000)))
-        context_only = historical or now >= deadline or (
-            not testing and datetime.fromisoformat(publication['published_at']) < self.started_at
-        )
+        context_only = not testing and (historical or now >= deadline)
+        if testing:
+            deadline = now + timedelta(seconds=settings.signal_timeout_seconds)
         if context_only:
             with self.storage.events(testing_revision=result['revision'] if testing else None) as events:
                 recorded = events.latest_decision(result['revision'])
@@ -180,7 +157,7 @@ class Runtime:
                 result.update(status='context_only', stage='event', reason=None, decision_id=recorded['decision_id'])
                 return
         if not result['inputs_saved']:
-            saved = self.operator.saved() if self.on_controls is not None else {}
+            saved = self.operator.saved()
             if saved.get('account_id') != settings.account_id:
                 saved = {}
             models = saved.get('models')
@@ -273,6 +250,7 @@ class Runtime:
 
 async def run(
     runtime: Runtime, channels: list[str], once: bool, *,
+    dispatch: Callable[[], None],
     consume: Callable[[Callable[[], Awaitable[None]]], Awaitable[int]],
     refresh_futures_catalog: Callable[[], None], on_phase: Callable[[str], None] | None,
 ) -> int:
@@ -298,7 +276,7 @@ async def run(
             if on_phase is not None:
                 on_phase('running')
             await in_worker(runtime.refresh)
-        await in_worker(runtime.process)
+        await in_worker(dispatch)
 
     async def monitor() -> None:
         loop = asyncio.get_running_loop()

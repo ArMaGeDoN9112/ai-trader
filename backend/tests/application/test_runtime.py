@@ -1,6 +1,6 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -271,7 +271,13 @@ class RuntimeAcceptance(RiskFixture):
         def model(**kwargs: Any) -> Any:
             return endpoint.model(RoleSettings(model=kwargs['model']))
 
-        with (patch('news_futures.llm_clients.chat.OpenRouterChat', side_effect=model),
+        from news_futures.delivery import revision_task
+        from news_futures.llm_clients.quota import QUOTA_PATH, OpenRouterQuota
+
+        OpenRouterQuota(QUOTA_PATH, Event())
+        with (patch('news_futures.delivery.revision_task.apply_async',
+                    side_effect=lambda *, args, **kwargs: revision_task.run(*args)),
+              patch('news_futures.llm_clients.chat.OpenRouterChat', side_effect=model),
               patch('news_futures.startup.utc_now',
                     side_effect=chain((started_at or self.started_at,), iter(utc_now, None))),
               patch('sys.argv', ['news_futures', 'serve', str(self.profile), '--once']),
@@ -333,6 +339,81 @@ class RuntimeAcceptance(RiskFixture):
             admission = reserve_entry(events, archive, directory, account_id=self.account_id,
                                       allowed_contracts={self.contract_id}, read_snapshot=self.broker.read_risk)
         self.assertEqual(admission.reason, 'testing_publication')
+
+    def test_celery_redelivery_reconciles_interrupted_sandbox_entry(self) -> None:
+        from news_futures.delivery import revision_task
+        from news_futures.llm_clients.quota import OpenRouterQuota
+        from news_futures.storage.delivery import reserve_deliveries
+
+        self.sandbox()
+        self.broker.crash_after_entry = True
+        with self.assertRaises(KeyboardInterrupt):
+            self.open_position()
+        self.broker.state = replace(self.broker.state, settled=False)
+        profile = load_settings(self.profile)
+        quota = self.root / 'quota'
+        OpenRouterQuota(quota, Event())
+        with (patch('news_futures.storage.delivery.QUOTA_PATH', quota),
+              exclusive_operation(profile.publications, 'recovery'), Archive(profile.publications) as archive):
+            archive.initialize_runtime()
+            msg, = reserve_deliveries(archive)
+            revision_task.run(profile.model_dump_json(), 'recovery', *msg)
+            revision_task.run(profile.model_dump_json(), 'recovery', *msg)
+            self.assertEqual(self.broker.calls, ['enter'])
+            self.assertEqual(tuple(archive.db.exec_driver_sql(
+                'SELECT runtime_done, attempts FROM revisions WHERE revision=%s', (msg[0],)).one()), (False, 0))
+            self.broker.state = replace(self.broker.state, settled=True)
+            archive.db.exec_driver_sql('UPDATE revisions SET available_at=now()')
+            msg, = reserve_deliveries(archive)
+            revision_task.run(profile.model_dump_json(), 'recovery', *msg)
+            revision_task.run(profile.model_dump_json(), 'recovery', *msg)
+            self.assertEqual(self.broker.calls, ['enter', 'sl', 'tp'])
+            self.assertFalse(archive.pending_revisions())
+
+    @unittest.skipUnless(os.environ.get('TRADER_TEST_AMQP'), 'requires an isolated RabbitMQ broker')
+    def test_celery_resumes_manual_analysis_after_quota_change(self) -> None:
+        from celery.contrib.testing.worker import start_worker
+        from time import monotonic, sleep
+        from news_futures.delivery import RevisionProducer, app, revision_task
+        from news_futures.llm_clients.quota import DEFAULT_LIMITS, OpenRouterQuota, request_counts
+
+        self.sandbox()
+        profile = load_settings(self.profile)
+        path = self.root / 'quota'
+        quota = OpenRouterQuota(path, Event())
+        quota.configure(DEFAULT_LIMITS | {'history_day': 1})
+        with Archive(profile.publications) as archive:
+            archive.initialize_runtime()
+            incoming = archive.enqueue_test('SBER опубликовал повышенный прогноз.')
+            revision = incoming.revision_key()
+            endpoint = ScriptedEndpoint([self.delegate(), self.market_call(),
+                                         self.analyst_answer(self.proposal('enter', incoming)), review()])
+            with (patch('news_futures.startup.QUOTA_PATH', path), patch('news_futures.storage.delivery.QUOTA_PATH', path),
+                  patch('news_futures.startup.OpenRouterQuota', OpenRouterQuota),
+                  patch('news_futures.llm_clients.chat.OpenRouterChat',
+                        side_effect=lambda **kw: endpoint.model(RoleSettings(model=kw['model']))),
+                  exclusive_operation(profile.publications, 'test-run'),
+                  start_worker(app, perform_ping_check=False, queues=['history'], pool='threads', shutdown_timeout=25)):
+                def wait_for(condition: str) -> None:
+                    end = monotonic() + 15
+                    while monotonic() < end:
+                        if archive.db.exec_driver_sql(f'SELECT {condition} FROM revisions WHERE revision=%s',
+                                                      (revision,)).scalar_one():
+                            return
+                        sleep(0.05)
+                    self.fail(f'Worker did not reach {condition}')
+
+                producer = RevisionProducer(profile, 'test-run', revision_task)
+                producer.publish_pending()
+                wait_for("delivery='quota'")
+                self.assertEqual(request_counts(path)['history_used'], 1)
+                quota.configure(DEFAULT_LIMITS)
+                producer.publish_pending()
+                wait_for('runtime_done')
+        self.assertEqual(self.report(incoming)['result']['status'], 'candidate')
+        self.assertEqual(len(self.category_requests), 1)
+        self.assertEqual(request_counts(path)['fresh_used'], 0)
+        self.write_broker.assert_not_called()
 
     def tool_call(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         return {'tool_calls': [{'id': f'call-{name}', 'type': 'function',
@@ -688,7 +769,9 @@ class RuntimeAcceptance(RiskFixture):
         with self.assertRaises(Interrupted):
             self.serve(self.delegate(), self.market_call(), self.analyst_answer(self.proposal('enter', incoming)), interrupt)
         self.market.differences.append(Difference(self.market.pts, [incoming]))
-        self.assertEqual(self.serve(started_at=utc_now()).requests, [])
+        expired = incoming.received_at + timedelta(seconds=61)
+        with patch('news_futures.runtime.utc_now', return_value=expired):
+            self.assertEqual(self.serve(started_at=utc_now()).requests, [])
         self.assertEqual(len(self.jev_requests), 1)
         self.assertEqual(self.broker.calls, [])
         self.assertEqual(self.report(incoming)['result']['status'], 'context_only')
@@ -696,13 +779,18 @@ class RuntimeAcceptance(RiskFixture):
     def test_restart_makes_missed_editions_available_to_the_next_analyst(self) -> None:
         self.sandbox()
         incoming = self.news(self.market, 'SBER raised its forecast.')
-        with patch.object(Runtime, 'process', side_effect=Interrupted):
+        old = utc_now() - timedelta(minutes=20)
+        incoming = replace(incoming, published_at=old, received_at=old)
+        self.market.differences[-1] = Difference(self.market.pts, [incoming])
+        with patch('news_futures.delivery.RevisionProducer.publish_pending', side_effect=Interrupted):
             with self.assertRaises(Interrupted):
                 self.serve()
         restarted_at = utc_now()
         edited = replace(incoming, edited_at=utc_now(), change='edit', text='SBER updated its forecast.')
+        self.market.pts += 1
+        self.market.differences.append(Difference(self.market.pts, [incoming, edited]))
+        self.serve()
         fresh = self.news(self.market, 'SBER raised its dividend.')
-        self.market.differences[-1] = Difference(self.market.pts, [incoming, edited, fresh])
         self.serve(self.delegate(), self.tool_call('get_company_news', {'company_id': 'sber'}), self.market_call(), self.analyst_answer(self.proposal('enter', fresh)),
                    review(), started_at=restarted_at)
         self.assertEqual([call['state']['publication'] for call in self.jev_requests],
@@ -755,6 +843,21 @@ class RuntimeAcceptance(RiskFixture):
         self.assertEqual(observed, [('openrouter', 'test/analyst'), ('openrouter', 'test/analyst'),
                                     ('groq', 'openai/gpt-oss-120b'), ('openrouter', 'test/new-analyst')])
 
+    def process_with(self, runtime: Runtime) -> None:
+        from news_futures.delivery import revision_task
+        from news_futures.llm_clients.quota import OpenRouterQuota
+        from news_futures.storage.delivery import reserve_deliveries
+
+        quota = self.root / 'quota'
+        OpenRouterQuota(quota, Event())
+        settings = runtime.settings
+        with (patch('news_futures.delivery.runtime_clients', side_effect=lambda *a, **kw: nullcontext((runtime, None))),
+              patch('news_futures.storage.delivery.QUOTA_PATH', quota),
+              exclusive_operation(settings.publications, 'test-run'), Archive(settings.publications) as archive):
+            while messages := reserve_deliveries(archive):
+                for msg in messages:
+                    revision_task.run(settings.model_dump_json(), 'test-run', *msg)
+
     def test_panel_groq_switch_routes_every_model_request_to_groq(self) -> None:
         settings = load_settings(self.profile).model_copy(update={'coordinator': RoleSettings(model='test/coordinator')})
         controls = OperatorState(self.root)
@@ -806,8 +909,7 @@ class RuntimeAcceptance(RiskFixture):
         runtime = Runtime(settings, lambda *_: self.broker, None,
                           models=AnalysisModels(chat_model, choices), storage=PostgresRuntimeStorage(settings),
                           read_limit=limit_broker_read,
-                          on_controls=lambda **event: applied.append(event),
-                          started_at=self.started_at)
+                          on_controls=lambda **event: applied.append(event))
         archive = Archive(settings.publications)
         with closing(archive.db):
             archive.initialize_runtime()
@@ -819,7 +921,7 @@ class RuntimeAcceptance(RiskFixture):
               patch('news_futures.llm_clients.decisions.request_choices',
                     side_effect=lambda _, *args, **kw: request_choices(httpx.MockTransport(route_reply), *args, **kw)),
               patch('builtins.print')):
-            runtime.process()
+            self.process_with(runtime)
         self.assertEqual(token.call_count, 8)
         token.assert_called_with('groq', 'api_key')
         self.assertEqual([request['model'] for request in endpoint.requests], ['openai/gpt-oss-120b'] * 8)
@@ -884,8 +986,8 @@ class RuntimeAcceptance(RiskFixture):
                     network, 'test-key', transport=transport, aggregator=aggregator,
                 ),
             ), storage=PostgresRuntimeStorage(settings), read_limit=limit_broker_read,
-                              on_controls=lambda **event: applied.append(event), started_at=self.started_at)
-            runtime.process()
+                              on_controls=lambda **event: applied.append(event))
+            self.process_with(runtime)
         report = self.report(incoming)
         self.assertEqual(report['result']['stage'], 'agent', report['result'])
         self.assertEqual(requests, [['category_financial'], ['company_0', 'company_1'], ['instrument']])

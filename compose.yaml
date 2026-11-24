@@ -1,3 +1,21 @@
+x-runtime: &runtime
+    build: ./backend
+    environment:
+      CELERY_BROKER_URL: amqp://trader:${TRADER_RABBIT_PASSWORD:-trader-local}@rabbitmq:5672//
+      XDG_STATE_HOME: /state
+      DATABASE_URL: "host=postgres dbname=trader user=trader"
+      PGPASSWORD: ${TRADER_POSTGRES_PASSWORD:-trader-local}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - type: bind
+        source: ./.local
+        target: /app/backend/.local
+        bind:
+          create_host_path: false
+      - telegram:/state
+
 services:
   postgres:
     image: postgres:17-alpine
@@ -14,30 +32,37 @@ services:
       retries: 6
 
   backend:
-    build: ./backend
+    <<: *runtime
     command: ["operator-api", ".local/runtime.json", "--bind", "0.0.0.0"]
     init: true
     stop_signal: SIGINT
     stop_grace_period: 60s
-    environment:
-      XDG_STATE_HOME: /state
-      DATABASE_URL: "host=postgres dbname=trader user=trader"
-      PGPASSWORD: ${TRADER_POSTGRES_PASSWORD:-trader-local}
-    depends_on:
-      postgres:
-        condition: service_healthy
-    volumes:
-      - type: bind
-        source: ./.local
-        target: /app/backend/.local
-        bind:
-          create_host_path: false
-      - telegram:/state
     healthcheck:
       test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8765/api/session', timeout=2).close()"]
       interval: 5s
       timeout: 3s
       retries: 6
+
+  rabbitmq:
+    image: rabbitmq:4-alpine
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: trader
+      RABBITMQ_DEFAULT_PASS: ${TRADER_RABBIT_PASSWORD:-trader-local}
+    volumes:
+      - rabbitmq:/var/lib/rabbitmq
+
+  fresh:
+    <<: *runtime
+    entrypoint: ["celery", "-A", "news_futures.delivery", "worker"]
+    command: ["-Q", "fresh", "-P", "threads", "-c", "6", "--hostname=fresh@%h"]
+    restart: unless-stopped
+
+  history:
+    <<: *runtime
+    entrypoint: ["celery", "-A", "news_futures.delivery", "worker"]
+    command: ["-Q", "history", "-P", "threads", "-c", "6", "--hostname=history@%h"]
+    restart: unless-stopped
 
   frontend:
     build: ./frontend
@@ -50,3 +75,4 @@ services:
 volumes:
   postgres:
   telegram:
+  rabbitmq:

@@ -36,8 +36,7 @@ from news_futures.common.artifacts import replace_json
 from news_futures.common.errors import Rejected, RuntimeErrorInfo, error_code
 from news_futures.schemas.company import AccountBalance, MAX_SNAPSHOT_AGE
 from news_futures.schemas.contracts import Contract, Review, RoleSettings, Settings
-from news_futures.dataflows.publications import publication_digest
-from news_futures.dataflows.publications import utc_now
+from news_futures.dataflows.publications import TEST_SOURCE, publication_digest, utc_now
 
 
 TEAM_DIRECTORY = 'tool-agent'
@@ -118,9 +117,12 @@ def run_analysis(
                             outcome=state.outcome, calls=state.calls)
         replace_json(directory / 'trace.json', result.model_dump(mode='json', exclude_unset=True))
 
+    invocation_deadline = min(deadline, utc_now() + timedelta(seconds=limits.run_seconds))
+
     def limit(state: AgentState) -> int:
         check_stop()
-        remaining = int((min(deadline, state.deadline) - utc_now()).total_seconds() * 1000)
+        expires = invocation_deadline if publication.source == TEST_SOURCE else min(deadline, state.deadline)
+        remaining = int((expires - utc_now()).total_seconds() * 1000)
         if remaining <= 0:
             raise RuntimeErrorInfo('agent_deadline')
         return remaining
@@ -429,6 +431,8 @@ def run_analysis(
         record.latency_ms = round((perf_counter() - started) * 1000)
         state.calls.append(record)
         trace(state)
+        if state.outcome and state.outcome.status == 'failed':
+            raise RuntimeErrorInfo(str(state.outcome.reason))
         if state.outcome:
             next_node = END
         elif kind == 'analyst':
@@ -450,10 +454,15 @@ def run_analysis(
         'recursion_limit': 3 + limits.max_turns + min(limits.max_reads, limits.max_turns) + limits.max_reviews,
     }
     saved = compiled.get_state(config)
+    if saved.parent_config and not saved.next:
+        previous_outcome = AgentState.model_validate_json(saved.values['state']).outcome
+        if previous_outcome and previous_outcome.status == 'failed':
+            config = compiled.update_state(saved.parent_config, None, as_node='__copy__')
+            saved = compiled.get_state(config)
     if saved.created_at and not saved.next:
         final = AgentState.model_validate_json(saved.values['state'])
     else:
-        initial = AgentState(deadline=min(deadline, utc_now() + timedelta(seconds=limits.run_seconds)))
+        initial = AgentState(deadline=invocation_deadline)
         result = compiled.invoke(None if saved.created_at else {'state': initial.model_dump_json()},
                                  config, durability='sync')
         final = AgentState.model_validate_json(result['state'])
