@@ -10,11 +10,29 @@ from sqlalchemy import Connection
 from news_futures.dataflows.publications import TEST_SOURCE, utc_now
 from news_futures.common.paths import QUOTA_PATH
 from news_futures.storage.database import has_table, lock_key, read_archive, schema_name, transaction
-from news_futures.storage.publications import Archive, QUEUE_QUERY
+from news_futures.storage.publications import Archive, QUEUE_QUERY, revision_order
 from news_futures.trading.sizing import load_risk_policy
 
 
 LANES = ('fresh', 'history')
+
+
+def _queue_revision(table: str) -> str:
+    return f"""
+        SELECT candidate.revision FROM {table} candidate
+        WHERE candidate.publication::json ->> 'id' = revisions.publication::json ->> 'id'
+        ORDER BY (candidate.delivery='running' AND NOT candidate.runtime_done) DESC,
+                 {revision_order('candidate')} LIMIT 1
+    """
+
+
+CURRENT_QUEUE = f"{QUEUE_QUERY} AND revisions.revision = ({_queue_revision('revisions')})"
+COMPLETED_PUBLICATIONS = f"""
+    SELECT DISTINCT ON (publication::json ->> 'id') revision, publication, result, d.ordinal
+    FROM runtime_decisions d JOIN revisions USING (revision)
+    WHERE runtime_done AND result::json ->> 'status' != 'processing'
+    ORDER BY publication::json ->> 'id', {revision_order('revisions')}
+"""
 
 
 def _routed_query() -> str:
@@ -25,7 +43,7 @@ def _routed_query() -> str:
                 (queue.publication::json->>'published_at')::timestamptz + interval '{load_risk_policy().max_news_age_seconds} seconds',
                 (queue.publication::json->>'received_at')::timestamptz + timeout_seconds * interval '1 second'
             )) <= now() THEN 'history' ELSE 'fresh' END AS target
-        FROM ({QUEUE_QUERY}) queue CROSS JOIN queue_controls
+        FROM ({CURRENT_QUEUE}) queue CROSS JOIN queue_controls
     """
 
 
@@ -65,9 +83,10 @@ class RevisionQueue:
     @staticmethod
     def fresh_waiting(db: Connection, schema: str) -> bool:
         return bool(db.exec_driver_sql(f"""
-            SELECT EXISTS (SELECT 1 FROM {schema}.revisions LEFT JOIN {schema}.runtime_decisions USING (revision)
+            SELECT EXISTS (SELECT 1 FROM {schema}.revisions AS revisions LEFT JOIN {schema}.runtime_decisions USING (revision)
                 CROSS JOIN {schema}.queue_controls
                 WHERE lane='fresh' AND quota_version IS NOT NULL AND NOT runtime_done AND status!='removed'
+                AND revisions.revision = ({_queue_revision(f'{schema}.revisions')})
                 AND coalesce((result::json->>'deadline_at')::timestamptz,
                              (publication::json->>'received_at')::timestamptz + timeout_seconds * interval '1 second') > now()
                 AND fresh>0 AND NOT EXISTS (SELECT 1 FROM {schema}.queue_pause))
@@ -94,8 +113,8 @@ class RevisionQueue:
                 """, (lane,)).all():
                     if db.exec_driver_sql('SELECT pg_try_advisory_xact_lock(%s)', (lock_key(self._archive.path, revision),)).scalar_one():
                         db.exec_driver_sql("UPDATE revisions SET delivery='ready', available_at=now() WHERE revision=%s", (revision,))
-                occupied = db.exec_driver_sql("""
-                    SELECT count(*) FROM revisions WHERE lane=%s AND NOT runtime_done AND status!='removed'
+                occupied = db.exec_driver_sql(f"""
+                    SELECT count(*) FROM ({CURRENT_QUEUE}) queue WHERE lane=%s
                         AND (delivery='running' OR (delivery='sent' AND available_at>now()))
                 """, (lane,)).scalar_one()
                 if slots <= occupied:
@@ -157,9 +176,10 @@ class RevisionQueue:
     def manual_retry(self, revision: str) -> bool:
         with transaction(self._archive.db):
             self._archive.lock_writes()
-            row = self._archive.db.exec_driver_sql("""
+            row = self._archive.db.exec_driver_sql(f"""
                 SELECT result FROM runtime_decisions JOIN revisions USING (revision)
-                WHERE revision=%s AND runtime_done AND result::json->>'status'='failed' FOR UPDATE
+                WHERE revision=%s AND runtime_done AND result::json->>'status'='failed'
+                  AND revisions.revision = ({_queue_revision('revisions')}) FOR UPDATE
             """, (revision,)).scalar()
             if not row:
                 return False
@@ -195,7 +215,7 @@ class RevisionQueue:
             self._archive.lock_writes()
             return self._archive.db.exec_driver_sql(f"""
                 UPDATE revisions SET status = 'removed' WHERE revision IN (
-                    SELECT revision FROM ({QUEUE_QUERY}) AS queue WHERE revision = %s
+                    SELECT revision FROM ({CURRENT_QUEUE}) AS queue WHERE revision = %s
                     AND delivery != 'running')
                 RETURNING revision
             """, (revision,)).first() is not None
@@ -212,28 +232,35 @@ class RevisionQueue:
         return True
 
     @classmethod
-    def snapshot(cls, path: Path, after: int) -> QueueSnapshot:
+    def snapshot(cls, path: Path, before: int | None = None) -> QueueSnapshot:
         if not cls.prepare_archive(path):
             return QueueSnapshot(False, {name: {'slots': 1, 'active': 0, 'unfinished': 0} for name in LANES},
                                  dict(waiting=0, claimed=0, completed=0, context=0, failed=0), [], None)
         with read_archive(path) as db:
             paused = _queue_paused(db)
             lanes = _queue_lanes(db)
-            rows = _queue_page(db, after, 51)
+            rows = db.exec_driver_sql(f"""
+                SELECT q.*
+                FROM ({_routed_query()}) q
+                WHERE %s::bigint IS NULL OR ((q.publication::json ->> 'published_at')::timestamptz, q.ordinal) < (
+                    SELECT (publication::json ->> 'published_at')::timestamptz, ordinal FROM revisions WHERE ordinal = %s
+                )
+                ORDER BY (q.publication::json ->> 'published_at')::timestamptz DESC, q.ordinal DESC LIMIT 51
+            """, (before, before)).mappings().all()
             stats = dict(db.exec_driver_sql(f"""
                 SELECT count(*) FILTER (WHERE delivery!='running') AS waiting,
                        count(*) FILTER (WHERE delivery='running') AS claimed
-                FROM ({QUEUE_QUERY}) AS queue
+                FROM ({CURRENT_QUEUE}) AS queue
             """).mappings().one())
-            stats.update(db.exec_driver_sql("""
+            stats.update(db.exec_driver_sql(f"""
                 SELECT count(*) FILTER (WHERE result::json ->> 'status' != 'failed') AS completed,
                        count(*) FILTER (WHERE result::json ->> 'status' = 'context_only') AS context,
                        count(*) FILTER (WHERE result::json ->> 'status' = 'failed') AS failed
-                FROM runtime_decisions JOIN revisions USING (revision)
-                WHERE runtime_done AND (result::json ->> 'at')::timestamptz >= now() - interval '24 hours'
+                FROM ({COMPLETED_PUBLICATIONS}) AS completed
+                WHERE (result::json ->> 'at')::timestamptz >= now() - interval '24 hours'
             """).mappings().one())
-        items = [row | {'publication': json.loads(row['publication']),
-                        'result': json.loads(row['result']) if row['result'] else {}}
+        items = [dict(row) | {'publication': json.loads(row['publication']),
+                              'result': json.loads(row['result']) if row['result'] else {}}
                  for row in rows[:50]]
         return QueueSnapshot(paused, lanes, stats, items, rows[49]['ordinal'] if len(rows) > 50 else None)
 

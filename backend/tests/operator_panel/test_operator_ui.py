@@ -325,7 +325,7 @@ class OperatorTest(unittest.TestCase):
             revisions.append(json.loads(body)['revision'])
         status, body = self.request('GET', '/api/queue', **headers)
         self.assertEqual(status, 200)
-        self.assertEqual([row['revision'] for row in json.loads(body)['items']], revisions)
+        self.assertEqual([row['revision'] for row in json.loads(body)['items']], revisions[::-1])
         self.assertEqual(json.loads(body)['stats'], {'waiting': 2, 'claimed': 0, 'completed': 0, 'context': 0, 'failed': 0})
         with Archive(self.root / 'publications') as archive:
             with exclusive_operation(archive.path, 'panel-test'):
@@ -339,10 +339,10 @@ class OperatorTest(unittest.TestCase):
             self.assertEqual([row['revision'] for row in RevisionQueue(archive).pending_revisions()], revisions[:1])
 
             archive.save_result({'revision': revisions[0], 'status': 'context_only'})
-        stats = json.loads(self.request('GET', '/api/queue?after=9999', **headers)[1])['stats']
+        stats = json.loads(self.request('GET', '/api/queue?before=1', **headers)[1])['stats']
         self.assertEqual(stats, {'waiting': 0, 'claimed': 0, 'completed': 1, 'context': 1, 'failed': 0})
 
-    def test_queue_paginates_in_ordinal_order(self) -> None:
+    def test_queue_paginates_from_newest_publication(self) -> None:
         headers = {'Origin': self.origin, 'X-Operator-Session': self.session}
         status, body = self.request('GET', '/api/queue', **headers)
         self.assertEqual(status, 200)
@@ -351,19 +351,31 @@ class OperatorTest(unittest.TestCase):
         self.assertEqual(empty['items'], [])
         self.assertIsNone(empty['next'])
 
+        now = utc_now()
+        publications = [Publication('telegram:example', str(index), f'https://t.me/example/{index}', str(index),
+                                    now - timedelta(seconds=0 if index == 0 else 30 + (index + 1) // 2), now)
+                        for index in range(51)]
+        arrival_order = publications[1:] + publications[:1]
         with Archive(self.root / 'publications') as archive:
-            revisions = [archive.enqueue_test(str(index)).revision_key() for index in range(51)]
+            archive.save_batch('telegram:example', 51, arrival_order)
+        newest_first = [item.revision_key() for item in sorted(reversed(arrival_order),
+                                                               key=lambda item: item.published_at, reverse=True)]
         status, body = self.request('GET', '/api/queue', **headers)
         self.assertEqual(status, 200)
         first = json.loads(body)
-        self.assertEqual([item['revision'] for item in first['items']], revisions[:50])
-        self.assertEqual(first['next'], 50)
-        status, body = self.request('GET', '/api/queue?after=50', **headers)
+        self.assertEqual([item['revision'] for item in first['items']], newest_first[:50])
+        self.assertIsNotNone(first['next'])
+        status, body = self.request('GET', f"/api/queue?before={first['next']}", **headers)
         self.assertEqual(status, 200)
         second = json.loads(body)
-        self.assertEqual([item['revision'] for item in second['items']], revisions[50:])
+        self.assertEqual([item['revision'] for item in second['items']], newest_first[50:])
         self.assertEqual(second['stats'], first['stats'])
         self.assertIsNone(second['next'])
+        status, _ = self.request('POST', '/api/queue/remove', body={'revision': newest_first[49]}, **headers)
+        self.assertEqual(status, 200)
+        status, body = self.request('GET', f"/api/queue?before={first['next']}", **headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)['items'], second['items'])
 
     def test_queue_controls_and_final_failure_retry(self) -> None:
         from news_futures.llm_clients.quota import DEFAULT_LIMITS, request_counts

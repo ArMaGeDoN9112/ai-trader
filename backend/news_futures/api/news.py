@@ -10,7 +10,7 @@ from sqlalchemy import Connection
 
 from news_futures.api.redaction import visible
 from news_futures.storage.database import has_table, read_archive
-from news_futures.storage.delivery import RevisionQueue
+from news_futures.storage.delivery import COMPLETED_PUBLICATIONS, RevisionQueue
 from news_futures.storage.publications import Archive
 from news_futures.storage.trades import journal_events
 from news_futures.common.paths import persistent_path
@@ -468,11 +468,10 @@ class NewsQueries:
         if not RevisionQueue.prepare_archive(self._root / 'publications'):
             return {'items': [], 'next': None}
         with read_archive(self._root / 'publications') as db:
-            rows = db.exec_driver_sql("""
+            rows = db.exec_driver_sql(f"""
                 SELECT revision, publication, result, d.ordinal
-                FROM runtime_decisions d JOIN revisions USING (revision)
-                WHERE runtime_done AND d.result::json ->> 'status' != 'processing'
-                  AND (%s::bigint IS NULL OR (d.result::json ->> 'at', d.ordinal) < (
+                FROM ({COMPLETED_PUBLICATIONS}) d
+                WHERE (%s::bigint IS NULL OR (d.result::json ->> 'at', d.ordinal) < (
                       SELECT result::json ->> 'at', ordinal FROM runtime_decisions WHERE ordinal = %s
                   ))
                 ORDER BY d.result::json ->> 'at' DESC, d.ordinal DESC LIMIT 51

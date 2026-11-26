@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import timedelta
 import json
 from typing import Any
@@ -37,6 +38,26 @@ class DeliveryTest(unittest.TestCase):
         fresh = Publication('channel', '1', 'https://example.org/post', 'fresh', now, now)
         self.archive.save_batch('channel', 1, [fresh])
         return fresh.revision_key()
+
+    def test_queue_replaces_waiting_telegram_editions(self) -> None:
+        now = utc_now()
+        original = Publication('telegram:123', '7', 'https://t.me/example/7', 'original', now, now)
+        self.archive.save_batch(original.source, 1, [original])
+        queue = RevisionQueue(self.archive)
+        sent, = queue.reserve()
+        first_edit = replace(original, text='first edit', edited_at=now + timedelta(seconds=1), change='edit')
+        latest = replace(first_edit, text='latest edit', edited_at=now + timedelta(seconds=2))
+        self.archive.save_batch(original.source, 2, [latest, first_edit, original])
+
+        snapshot = RevisionQueue.snapshot(self.archive.path)
+        self.assertEqual([row['publication']['text'] for row in snapshot.items], [latest.text])
+        self.assertEqual(snapshot.stats['waiting'], 1)
+        self.assertIsNone(queue.claim(*sent, 'run', 'observation'))
+        delivery, = queue.reserve()
+        self.assertEqual(delivery[0], latest.revision_key())
+        self.assertTrue(queue.cancel(latest.revision_key()))
+        self.assertFalse(queue.pending_revisions())
+        self.assertEqual(len(self.archive.report()['revisions']), 3)
 
     def test_cancel_after_publication_and_expiry_before_claim(self) -> None:
         fresh = self.fresh()
@@ -108,7 +129,7 @@ class DeliveryTest(unittest.TestCase):
                 self.assertTrue(entered.wait(10))
                 fresh = self.fresh()
                 fresh_msg, = RevisionQueue(self.archive).reserve()
-                self.assertEqual(RevisionQueue.snapshot(self.archive.path, after=0).lanes['history']['active'], 1)
+                self.assertEqual(RevisionQueue.snapshot(self.archive.path).lanes['history']['active'], 1)
                 RevisionQueue(self.archive).set_paused(True)
                 deliver(fresh_msg)
                 self.assertEqual(processed, [history])
@@ -121,7 +142,7 @@ class DeliveryTest(unittest.TestCase):
             finally:
                 released.set()
             future.result()
-        self.assertFalse(any(q['unfinished'] for q in RevisionQueue.snapshot(self.archive.path, after=0).lanes.values()))
+        self.assertFalse(any(q['unfinished'] for q in RevisionQueue.snapshot(self.archive.path).lanes.values()))
 
     def test_retry_budget_duplicate_and_manual_retry(self) -> None:
         revision = self.fresh()
@@ -176,7 +197,7 @@ class DeliveryTest(unittest.TestCase):
             with Archive(self.archive.path) as worker:
                 self.assertIsNotNone(RevisionQueue(worker).claim(*msg, 'run', 'observation'))
         RevisionQueue(self.archive).set_slots('history', 1)
-        self.assertEqual(RevisionQueue.snapshot(self.archive.path, after=0).lanes['history']['active'], 2)
+        self.assertEqual(RevisionQueue.snapshot(self.archive.path).lanes['history']['active'], 2)
         self.archive.save_result(dict(revision=first[0], status='context_only'))
         self.assertFalse(RevisionQueue(self.archive).reserve())
         self.archive.save_result(dict(revision=second[0], status='context_only'))

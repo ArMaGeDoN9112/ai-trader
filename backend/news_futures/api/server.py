@@ -325,10 +325,10 @@ def _register_queue_routes(operator: Operator, reads: APIRouter, commands: APIRo
             return JSONResponse(visible(operator.news_queries.history(before)))
 
     @reads.get('/queue')
-    def queue(after: int = 0) -> JSONResponse:
+    def queue(before: int | None = None) -> JSONResponse:
         with _read_errors():
             quota = request_counts()
-            snapshot = RevisionQueue.snapshot(worker.directory / 'publications', after)
+            snapshot = RevisionQueue.snapshot(worker.directory / 'publications', before)
             items = []
             for row in snapshot.items:
                 publication = row['publication']

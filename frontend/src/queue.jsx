@@ -71,8 +71,10 @@ export function QueueHistory({ refresh, command, disabled }) {
 }
 
 export function Queue({ refresh, online, busy, command, worker }) {
-  const [pages, setPages] = useState([0]);
-  const { data, error } = useResource('/api/queue?after=' + pages.at(-1), refresh, 5000);
+  const [pages, setPages] = useState([null]);
+  const before = pages.at(-1);
+  const path = '/api/queue';
+  const { data, error } = useResource(before === null ? path : query(path, { before }), refresh, 5000);
   const running = online && worker === 'running';
   const stats = data?.stats;
   return <div className="stack">
@@ -119,7 +121,7 @@ export function Queue({ refresh, online, busy, command, worker }) {
         </form>
       </Panel>
     </>}
-    <Panel title="Публикации" icon={ListOrdered} hint={data?.paused ? 'Очередь на паузе. Новые публикации продолжают поступать.' : 'В порядке поступления'}
+    <Panel title="Публикации" icon={ListOrdered} hint={data?.paused ? 'Очередь на паузе. Новые публикации продолжают поступать.' : 'Сначала самые новые по дате публикации'}
       actions={data && <button className="button" disabled={!online || busy || Boolean(error)}
         onClick={() => command('queue/pause', { paused: !data.paused })}>
         {data.paused ? <Play size={16} /> : <Pause size={16} />}
